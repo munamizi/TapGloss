@@ -19,6 +19,7 @@ internal sealed partial class LookupWindow : Window
     private const uint OwnerRelation = 4;
     private const int ToolWindowStyle = 0x80;
     private const int AppWindowStyle = 0x40000;
+    private const int NoActivateStyle = 0x08000000;
     private const int DisableDwmTransitions = 3;
     private const int DwmCornerPreference = 33;
     private const int DwmRoundCorners = 2;
@@ -62,7 +63,7 @@ internal sealed partial class LookupWindow : Window
     private bool _closing;
 
     /// <summary>
-    /// 通过隐藏宿主创建无任务栏按钮的浮窗，由 Windows 管理桌面切换。
+    /// 通过隐藏宿主创建不抢焦点的浮窗，由 Windows 管理桌面切换。
     ///
     /// Args:
     ///     desktopId - 触发查词时来源窗口所属的虚拟桌面。
@@ -86,6 +87,7 @@ internal sealed partial class LookupWindow : Window
         {
             _excludeFromTaskbar();
         }
+        _ensureNoActivateStyle();
         _outsideClicks = new OutsideClickWatcher(DispatcherQueue, Handle,
             (target, _, _) => _dismissFromUi(keepManualCopy: target != 0 && target == SourceWindow));
         SourceWindow = sourceWindow;
@@ -170,7 +172,7 @@ internal sealed partial class LookupWindow : Window
         nint owner = _createWindow(0, "STATIC", null, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         if (owner != 0)
         {
-            _setWindowOwner(popup, OwnerIndex, owner);
+            _setWindowLong(popup, OwnerIndex, owner);
             if (_getWindowOwner(popup, OwnerRelation) == owner)
             {
                 return owner;
@@ -185,9 +187,6 @@ internal sealed partial class LookupWindow : Window
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern nint _createWindow(uint extendedStyle, string className, string? title, uint style,
         int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
-    private static extern nint _setWindowOwner(nint window, int index, nint owner);
 
     [DllImport("user32.dll", EntryPoint = "GetWindow")]
     private static extern nint _getWindowOwner(nint window, uint relation);
@@ -206,8 +205,8 @@ internal sealed partial class LookupWindow : Window
         {
             // Shell 接口不可用时，用 Windows 的工具窗口样式屏蔽任务栏按钮。
             nint handle = Handle;
-            int style = _getWindowStyle(handle, ExtendedStyle);
-            _setWindowStyle(handle, ExtendedStyle, (style | ToolWindowStyle) & ~AppWindowStyle);
+            nint style = _getWindowLong(handle, ExtendedStyle);
+            _setWindowLong(handle, ExtendedStyle, (style | ToolWindowStyle) & ~AppWindowStyle);
         }
     }
 
@@ -261,17 +260,18 @@ internal sealed partial class LookupWindow : Window
             return;
         }
 
-        bool canShow = DesktopId == Guid.Empty || VirtualDesktop._isCurrent(DesktopId, SourceWindow);
-        if (canShow && !AppWindow.IsVisible)
+        bool? onCurrentDesktop = DesktopId == Guid.Empty ? true : VirtualDesktop._isCurrent(DesktopId, SourceWindow);
+        if (onCurrentDesktop == true && !AppWindow.IsVisible)
         {
             AppWindow.Show(activateWindow: false);
+            _ensureNoActivateStyle();
             _outsideClicks._start();
             if (_checkShellDesktop())
             {
                 return;
             }
         }
-        else if (!canShow && AppWindow.IsVisible)
+        else if (onCurrentDesktop == false && AppWindow.IsVisible)
         {
             // 系统未接管时，切走即收起本次查词，避免返回时再补弹。
             _dismiss(keepManualCopy: false);
@@ -322,11 +322,24 @@ internal sealed partial class LookupWindow : Window
     [DllImport("dwmapi.dll", EntryPoint = "DwmSetWindowAttribute")]
     private static extern int _setDwmWindowAttribute(nint window, int attribute, ref int value, int valueSize);
 
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
-    private static extern int _getWindowStyle(nint window, int index);
+    // 创建和显示后都复核不激活样式，WinUI 清除该位时重新设置。
+    private void _ensureNoActivateStyle()
+    {
+        nint handle = Handle;
+        nint style = _getWindowLong(handle, ExtendedStyle);
+        if ((style & NoActivateStyle) == 0)
+        {
+            _setWindowLong(handle, ExtendedStyle, style | NoActivateStyle);
+        }
+    }
 
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
-    private static extern int _setWindowStyle(nint window, int index, int style);
+    // 读取窗口的指针宽度属性。
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", ExactSpelling = true)]
+    private static extern nint _getWindowLong(nint window, int index);
+
+    // 设置指针宽度的窗口属性，用于宿主句柄和扩展样式。
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", ExactSpelling = true)]
+    private static extern nint _setWindowLong(nint window, int index, nint value);
 
     // 收起浮窗并清理本次交互，包括已被系统遮蔽的浮窗。
     internal void _hide()

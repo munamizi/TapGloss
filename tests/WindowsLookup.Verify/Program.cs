@@ -32,6 +32,8 @@ internal static class Program
                     string fixture = _copyWorkerFixture(_testBundle(directory));
                     _testWordNormalization();
                     _testSelectionRules();
+                    await _testCopyFocusRecoveryAsync();
+                    await _testClipboardFocusAndReplacementAsync();
                     _testNativeWindows();
                     _testDpapi(directory);
                     await _testJobAsync();
@@ -44,7 +46,8 @@ internal static class Program
                     await _testWordPreparationAsync(fixture);
                     await _testSelectionLifetimeAsync(fixture);
                     _testDiagnostics(directory);
-                    Console.WriteLine("TapGloss 单元测试通过，含 Job、UIA、DPAPI、原生窗口和语音回归。");
+                    _testLookupDiagnostics(directory);
+                    Console.WriteLine("TapGloss 单元测试通过，含 Job、UIA、剪贴板、DPAPI、原生窗口和语音回归。");
                     return 0;
                 case ["--integration", string application]:
                     await _testWorkerAsync(Path.GetFullPath(application));
@@ -101,25 +104,287 @@ internal static class Program
 
         SelectionCapture terminal = SelectionReader._scanFocusChain("edit", _ => "xterm",
             (node, _) => node == "xterm",
-            (node, _) => node == "edit" ? new(CaptureStatus.Selected, "sample") : null, () => true);
+            (node, _) => node == "edit" ? new(CaptureStatus.Selected, "sample") : null, _ => true);
         _check(terminal is { Status: CaptureStatus.Selected, IsTerminal: true },
             "成功获取文本后仍要检查终端祖先。");
         SelectionCapture empty = SelectionReader._scanFocusChain("edit", _ => "xterm",
-            (node, _) => node == "xterm", (_, _) => new(CaptureStatus.NoSelection), () => true);
+            (node, _) => node == "xterm", (_, _) => new(CaptureStatus.NoSelection), _ => true);
         _check(empty is { Status: CaptureStatus.Unavailable, FallbackMode: ClipboardFallbackMode.None },
             "终端空选区不得转到自动剪贴板。");
         SelectionCapture password = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
-            (_, _) => new(CaptureStatus.Protected), () => true);
+            (_, _) => new(CaptureStatus.Protected), _ => true);
         _check(password is { Status: CaptureStatus.Protected, FallbackMode: ClipboardFallbackMode.None },
             "密码控件应立即停止取词。");
         SelectionCapture moved = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
-            (_, _) => new(CaptureStatus.Selected, "sample"), () => false);
+            (_, _) => new(CaptureStatus.Selected, "sample"), _ => false);
         _check(moved is { Status: CaptureStatus.Unavailable, Text: null },
-            "焦点更改后不能返回旧控件的文字。");
+            "无法确认焦点时不能返回旧控件的文字。");
+
+        SelectionCapture ribbon = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
+            (_, _) => new(CaptureStatus.Selected, "sample"),
+            selected => selected && SelectionReader._canKeepSelectionAfterFocusMove(false, "NetUIHWND", 50025, true, false));
+        SelectionCapture retained = SelectionReader._confirmSelectedFocus(ribbon, 41, 42, true, false, true);
+        _check(retained is { Status: CaptureStatus.Selected, Text: "sample", VerifiedFocus: 0 },
+            "焦点进入同窗口功能区时应保留已读文本，粘贴时重认领焦点。");
+        _check(SelectionReader._confirmSelectedFocus(ribbon with { FocusMovedWithinWindow = true }, 41, 41, true, false, true)
+            is { Status: CaptureStatus.Selected, VerifiedFocus: 0 },
+            "UIA 已确认焦点变化时，即使原生句柄未变也需要重认领。");
+        _check(SelectionReader._confirmSelectedFocus(ribbon, 42, 42, true, false, true, ribbonFocus: true)
+            is { Status: CaptureStatus.Selected, Text: "sample", VerifiedFocus: 0 },
+            "功能区持有同一原生焦点时，已取得的选区仍可用，但粘贴要重新认领焦点。");
+        _check(!SelectionReader._canKeepSelectionAfterFocusMove(true, "NetUIHWND", 50010, true, true)
+            && !SelectionReader._canKeepSelectionAfterFocusMove(true, "NetUIHWND", 50010, false, false),
+            "功能区焦点容错不得放行密码控件或其他窗口。");
+        _check(SelectionReader._confirmSelectedFocus(ribbon, 41, 42, true, true, true).Status == CaptureStatus.Protected
+            && SelectionReader._confirmSelectedFocus(ribbon, 41, 42, true, false, false).Text is null,
+            "取词收尾仍应拦截密码框和跨窗口变化。");
+
+        SelectionCapture sameWindow = SelectionReader._automationFocusChanged(sameSource: true);
+        _check(sameWindow is { FallbackMode: ClipboardFallbackMode.Automatic, AutomationFocusChecked: false,
+                FocusMovedWithinWindow: true } && moved.FallbackMode == ClipboardFallbackMode.None,
+            "只允许同窗口焦点变化进入松键后的剪贴板复查。");
+        _check(ClipboardFallback._afterFocusRecheck(sameWindow, () => true, out _) is { Status: CaptureStatus.Unavailable }
+            && ClipboardFallback._afterFocusRecheck(sameWindow with { AutomationFocusChecked = true },
+                () => true, out _) is { Status: CaptureStatus.Unavailable },
+            "松键后 UIA 明确观察到焦点移动时不得发 Ctrl+C。");
+        SelectionCapture interfaceUnavailable = SelectionReader._automationUnavailable(null);
+        _check(ClipboardFallback._afterFocusRecheck(interfaceUnavailable, () => true, out _, originalFocusRetained: true) is null
+            && ClipboardFallback._afterFocusRecheck(interfaceUnavailable, () => true, out _) is { Status: CaptureStatus.Unavailable }
+            && ClipboardFallback._afterFocusRecheck(interfaceUnavailable with { AutomationFocusChecked = true },
+                () => true, out _) is null,
+            "接口不可用只可回退到保持不变的原控件或经过 UIA 安全核验的控件。");
+        _check(new[] { "NetUIHWND", "netuitoolwindow", "MsoCommandBarPopup", "MsoCommandBar", "NUIScrollViewer" }
+                .All(SelectionReader._isRibbonWindowClass)
+            && !SelectionReader._isRibbonWindowClass("OneNote::DocumentCanvas")
+            && !SelectionReader._isRibbonWindowClass("UnrelatedPopup"),
+            "只有已列出的 Office 功能区宿主类名可进入恢复。");
+
+        SelectionCapture transient = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
+            (_, _) => new(CaptureStatus.Selected, "sample"),
+            selected => SelectionReader._canRetainTransientSelection(selected, true, false, true, false));
+        _check(transient is { Status: CaptureStatus.Selected, Text: "sample" }
+            && SelectionReader._canRetainTransientSelection(true, true, false, false, true)
+            && !SelectionReader._canRetainTransientSelection(false, true, true, true, true)
+            && !SelectionReader._canRetainTransientSelection(true, false, true, true, true)
+            && !SelectionReader._canRetainTransientSelection(true, true, false, false, false),
+            "UIA 瞬态失焦只保留同源、安全且已获取的选区。");
+
+        SelectionCapture noSelection = new(CaptureStatus.NoSelection) { AutomationFocusChecked = true };
+        SelectionCapture ribbonEmpty = SelectionReader._markInitialRibbonFallback(noSelection,
+            SelectionReader._isRibbonWindowClass("NetUIHWND"));
+        _check(ribbonEmpty is { FallbackMode: ClipboardFallbackMode.Automatic, FocusMovedWithinWindow: true,
+                AutomationFocusChecked: false }
+            && SelectionReader._markInitialRibbonFallback(noSelection, false) == noSelection,
+            "初始功能区的空读结果应进入恢复，而正文空选区保持原判定。");
+        _check(SelectionReader._markInitialRibbonFallback(password, true) == password
+            && SelectionReader._markInitialRibbonFallback(empty, true) == empty,
+            "初始功能区不能取消密码或终端保护。");
+
+        SelectionCapture unavailableAutomation = SelectionReader._automationUnavailable(null);
+        _check(SelectionReader._canPasteAfterAutomationCheck(unavailableAutomation, 0, 0),
+            "同一前台窗口取词和粘贴时均无子句柄，UIA 不可用也应允许粘贴。");
+        _check(!SelectionReader._canPasteAfterAutomationCheck(unavailableAutomation, 0, 41)
+            && SelectionReader._canPasteAfterAutomationCheck(unavailableAutomation with { AutomationFocusChecked = true }, 0, 41)
+            && !SelectionReader._canPasteAfterAutomationCheck(sameWindow, 0, 41),
+            "焦点发生变化时必须重新核验，核验中再次变化不能粘贴。");
+        _check(!SelectionReader._canPasteAfterAutomationCheck(password, 0, 0)
+            && !SelectionReader._canPasteAfterAutomationCheck(terminal, 0, 0),
+            "没有子句柄时仍禁止向 UIA 已识别的密码框或终端粘贴。");
+
         SelectionCapture tooLong = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
-            (_, _) => new(CaptureStatus.TooLong), () => true);
+            (_, _) => new(CaptureStatus.TooLong), _ => true);
         _check(tooLong is { Status: CaptureStatus.TooLong, FallbackMode: ClipboardFallbackMode.None },
             "超出长度限制后不能转到自动剪贴板。");
+    }
+
+    // 用模拟时钟验证迟到功能区、双层 Esc、30 毫秒稳定等待及发键阻断。
+    private static async Task _testCopyFocusRecoveryAsync()
+    {
+        const int ribbon = 42;
+        const int canvas = 41;
+        int elapsedMs = 0;
+        var escapeTimes = new List<int>();
+
+        var recovery = new ClipboardFallback.CopyFocusRecovery();
+        var recovered = await ClipboardFallback._stabilizeCopyFocusAsync(ribbon, true, recovery,
+            () => elapsedMs switch
+            {
+                < 20 or 50 => (ribbon, true, null),
+                20 => (0, false, null),
+                _ => (canvas, false, null),
+            },
+            _trySendEscape, _elapsed, _advance);
+        _check(recovered is { Focus: canvas, Recheck: true, Issue: null }
+            && recovery.DismissCount == 1 && escapeTimes.SequenceEqual([0]) && elapsedMs == 90,
+            "暂时再次出现功能区时保留 Esc 间隔限制，画布稳定满 30 毫秒后继续。");
+
+        elapsedMs = 0;
+        escapeTimes.Clear();
+        recovery = new();
+        var doubleLayer = await ClipboardFallback._stabilizeCopyFocusAsync(ribbon, false, recovery,
+            () => escapeTimes.Count < 2 ? (ribbon, true, null) : (canvas, false, null),
+            _trySendEscape, _elapsed, _advance);
+        _check(doubleLayer is { Focus: canvas, Recheck: true, Issue: null }
+            && recovery.DismissCount == 2 && escapeTimes.SequenceEqual([0, 120]) && elapsedMs == 160,
+            "双层功能区保持 120 毫秒后才补发第二次 Esc，随后等待画布稳定。");
+
+        elapsedMs = 0;
+        escapeTimes.Clear();
+        recovery = new();
+        var stuck = await ClipboardFallback._stabilizeCopyFocusAsync(ribbon, false, recovery,
+            () => (ribbon, true, null), _trySendEscape, _elapsed, _advance);
+        _check(stuck is { Recheck: false, TimedOut: true, Issue.Status: CaptureStatus.Unavailable }
+            && escapeTimes.SequenceEqual([0, 120]) && elapsedMs == 600,
+            "两次 Esc 后仍滞留在功能区时，等待耗尽 600 毫秒并阻止 Ctrl+C。");
+
+        elapsedMs = 0;
+        escapeTimes.Clear();
+        recovery = new();
+        var unchanged = await ClipboardFallback._stabilizeCopyFocusAsync(canvas, false, recovery,
+            () => (canvas, false, null), _trySendEscape, _elapsed, _advance);
+        _check(unchanged is { Focus: canvas, Recheck: false, Issue: null } && elapsedMs == 0 && escapeTimes.Count == 0,
+            "普通焦点不需要复查时不等待也不发送 Esc。");
+        var recheck = await ClipboardFallback._stabilizeCopyFocusAsync(canvas, true, recovery,
+            () => (canvas, false, null), _trySendEscape, _elapsed, _advance);
+        _check(recheck is { Focus: canvas, Recheck: true, Issue: null } && elapsedMs == 30 && escapeTimes.Count == 0,
+            "需要复查时即使原生句柄未变也要等待 30 毫秒。");
+
+        SelectionCapture keysHeld = new(CaptureStatus.Unavailable, Detail: "按键未松开");
+        var blocked = await ClipboardFallback._stabilizeCopyFocusAsync(ribbon, true, recovery,
+            () => (ribbon, true, keysHeld), _trySendEscape, _elapsed, _advance);
+        _check(blocked.Issue == keysHeld && escapeTimes.Count == 0
+            && new[] { 0x12, 0x54, 0x52, 0x43, 0x56, 0x1B }.All(
+                trigger => ClipboardFallback._isTriggerKeyPressed(key => key == trigger)),
+            "仍按住 Alt、触发主键或 Esc 时不得发送 Esc。");
+
+        elapsedMs = 0;
+        int automationChecks = 0;
+        nint nativeFocus = canvas;
+        recovery = new();
+        var lateRibbon = await ClipboardFallback._prepareCopyFocusAsync(true, canvas, recovery, false,
+            required => ClipboardFallback._stabilizeCopyFocusAsync(canvas, required, recovery, _readNativeFocus,
+                _dismissLateRibbon, _elapsed, _advance),
+            _readNativeFocus, _recheckAutomation, () => true);
+        _check(lateRibbon is { Result: { Status: CaptureStatus.Selected, Text: "sample", VerifiedFocus: canvas },
+                Reason: LookupReason.AfterRecheckSelected }
+            && automationChecks == 2 && escapeTimes.SequenceEqual([30]) && elapsedMs == 70,
+            "UIA 复查期间迟到的功能区进入第二轮恢复，回到稳定画布后读取选区。");
+
+        // 记录模拟的 Esc 注入时刻，只允许对功能区执行。
+        Task<(bool Sent, SelectionCapture? Issue)> _trySendEscape(nint focus, TimeSpan remaining)
+        {
+            _check(focus == ribbon && remaining > TimeSpan.Zero, "Esc 只能在预算内发给已确认的功能区。");
+            escapeTimes.Add(elapsedMs);
+            return Task.FromResult<(bool, SelectionCapture?)>((true, null));
+        }
+
+        // 模拟 Esc 令迟到的功能区将焦点交回画布。
+        Task<(bool Sent, SelectionCapture? Issue)> _dismissLateRibbon(nint focus, TimeSpan remaining)
+        {
+            nativeFocus = canvas;
+            return _trySendEscape(focus, remaining);
+        }
+
+        // 读出会在首次 UIA 复查中跳到功能区的模拟原生焦点。
+        (nint Focus, bool Ribbon, SelectionCapture? Issue) _readNativeFocus() =>
+            (nativeFocus, nativeFocus == ribbon, null);
+
+        // 第一次复查触发迟到的功能区，第二次从画布成功取到选区。
+        Task<SelectionCapture> _recheckAutomation()
+        {
+            if (++automationChecks == 1)
+            {
+                nativeFocus = ribbon;
+                return Task.FromResult(SelectionReader._automationFocusChanged(sameSource: true));
+            }
+            return Task.FromResult(new SelectionCapture(CaptureStatus.Selected, "sample"));
+        }
+
+        // 将单测的模拟时钟换算为焦点等待时间。
+        TimeSpan _elapsed() => TimeSpan.FromMilliseconds(elapsedMs);
+
+        // 前进一个轮询间隔，无需真实等待。
+        Task _advance()
+        {
+            elapsedMs += 10;
+            return Task.CompletedTask;
+        }
+    }
+
+    // 验证取词诊断轮转，并拒绝把带空白、换行或字段分隔符的文本当成窗口类名。
+    private static void _testLookupDiagnostics(string directory)
+    {
+        string root = Path.Combine(directory, "lookup-diagnostic-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string path = Path.Combine(root, "lookup.log");
+            byte[] previous = new byte[LookupDiagnostics.MaxLogBytes - 8];
+            File.WriteAllBytes(path, previous);
+            File.WriteAllText(path + ".old", "old-generation");
+            LookupDiagnostics._write(root, LookupReason.UiaSelectedRibbonRetained, CaptureStatus.Selected,
+                "OneNote", "OneNote::DocumentCanvas", "NetUIToolWindow", false, 2, 181);
+
+            const string privateText = "private-selection translation-secret";
+            LookupDiagnostics._write(root, LookupReason.AfterRecheckUnverified, CaptureStatus.Unavailable,
+                privateText, "forged-field=value", "window-title\r\nclipboard-secret", true, 0, 42);
+            string[] lines = File.ReadAllLines(path);
+            _check(File.ReadAllBytes(path + ".old").SequenceEqual(previous)
+                && new FileInfo(path).Length < LookupDiagnostics.MaxLogBytes && lines.Length == 2,
+                "诊断超出上限时应完整轮转，仅保留一份上代日志。");
+            _check(lines[0].Contains("reason=uia-selected-ribbon-retained", StringComparison.Ordinal)
+                && lines[0].Contains("sourceClass=OneNote initialFocusClass=OneNote::DocumentCanvas finalFocusClass=NetUIToolWindow",
+                    StringComparison.Ordinal)
+                && lines[0].Contains("dismissCount=2 elapsedMs=181", StringComparison.Ordinal)
+                && lines[1].Contains("sourceClass=- initialFocusClass=- finalFocusClass=-", StringComparison.Ordinal)
+                && !lines[1].Contains("secret", StringComparison.Ordinal) && !lines[1].Contains("forged", StringComparison.Ordinal),
+                "日志只保留固定字段和有效原生类名，正文或追加字段不会写入。");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // 验证无句柄复制、剪贴板备份安全边界和替换后的恢复方式。
+    private static async Task _testClipboardFocusAndReplacementAsync()
+    {
+        _check(ClipboardFallback._isPromptUnownedCopy(10, 11, 11, 0, 0, TimeSpan.FromMilliseconds(200)),
+            "发键前后都无子句柄时，200 毫秒内的新序列应允许无所有者复制。");
+        _check(!ClipboardFallback._isPromptUnownedCopy(10, 11, 11, 0, 41, TimeSpan.FromMilliseconds(50))
+            && !ClipboardFallback._isPromptUnownedCopy(10, 11, 12, 0, 0, TimeSpan.FromMilliseconds(50))
+            && !ClipboardFallback._isPromptUnownedCopy(10, 11, 11, 0, 0, TimeSpan.FromMilliseconds(201)),
+            "焦点变化、锁内序列变化和超时都应拒绝无所有者复制。");
+
+        var emptyBackup = ClipboardFallback._backupClipboardFormats([], CancellationToken.None,
+            _ => 0, (_, _) => 0, (_, _, _) => 0, _ => { }, out string? emptyError);
+        _check(emptyBackup is { Count: 0 } && emptyError is null,
+            "无可备份格式时应返回空备份供替换流程决定是否恢复。");
+        var privacyBackup = ClipboardFallback._backupClipboardFormats([(0xC001, "CanIncludeInClipboardHistory")],
+            CancellationToken.None, _ => 0, (_, _) => 0, (_, _, _) => 0, _ => { }, out _);
+        var oversizedBackup = ClipboardFallback._backupClipboardFormats([(13, "")], CancellationToken.None,
+            _ => 1, (_, _) => 129u * 1024 * 1024, (_, _, _) => 1, _ => { }, out _);
+        _check(privacyBackup is null && oversizedBackup is null, "隐私标记备份失败和超过 128 MiB 仍应阻止替换。");
+
+        foreach (var (hadFormats, backupCount, restores) in new[] { (true, 0, 0), (false, 0, 1), (true, 1, 1) })
+        {
+            List<(uint Format, nint Handle)> backup = backupCount == 0 ? [] : [(13, 1)];
+            int restoreCalls = 0;
+            int freeCalls = 0;
+            int pasteCalls = 0;
+            var clipboard = new ClipboardFallback.ReplaceClipboardOperations(
+                () => true, () => { },
+                _ => (backup, hadFormats, null),
+                _ => (true, true), () => true, () => 12,
+                _ => { restoreCalls++; return true; }, _ => freeCalls++);
+            ReplaceResult result = await ClipboardFallback._replaceSelectionAsync(
+                () => null, clipboard, () => Task.FromResult(true), () => Task.FromResult(true),
+                () => Task.FromResult(true), () => true,
+                () => { pasteCalls++; return Task.FromResult((true, true)); },
+                (_, _) => Task.CompletedTask, restoreClipboard: true, CancellationToken.None);
+            _check(result.Status == ReplaceStatus.Succeeded && pasteCalls == 1 && restoreCalls == restores && freeCalls == 1,
+                "只有原剪贴板为空或有可恢复格式时才还原，三种情况都应完成替换并释放备份。");
+        }
     }
 
     // 用同一个文件验证旧 DPAPI 密文和当前存储的往返兼容。
@@ -603,6 +868,7 @@ internal static class Program
         using var reader = new SelectionAutomationWorker(executable, TimeSpan.FromMilliseconds(750));
         SelectionCapture first = await reader._readAsync(0, CancellationToken.None);
         _check(int.TryParse(first.Text, out int firstPid), "选区进程应返回测试进程号。");
+        _check(first.FocusMovedWithinWindow, "选区进程的焦点变化标记应随响应传回主进程。");
         using var process = Process.GetProcessById(firstPid);
         SelectionCapture second = await reader._readAsync(0, CancellationToken.None);
         _check(second.Text == first.Text, "空闲时间内应继续复用选区进程。");
@@ -623,6 +889,7 @@ internal static class Program
         {
             Status = CaptureStatus.Selected,
             Text = Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
+            FocusMovedWithinWindow = true,
         });
         while (Console.ReadLine() is not null)
         {

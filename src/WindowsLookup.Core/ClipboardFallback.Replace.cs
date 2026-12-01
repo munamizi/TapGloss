@@ -23,15 +23,15 @@ public static partial class ClipboardFallback
 {
     private const ushort PasteKey = 0x56;
     private const int ReplaceClipboardAttempts = 4;
-    private static readonly int[] PasteTriggerKeys = [0x10, 0x11, 0x12, 0x5B, 0x5C, PasteKey];
 
     /// <summary>
     /// 将英文译文粘贴回发起查词的窗口。
     ///
     /// 步骤：
     ///     1. 校验来源，需要时备份原剪贴板，再写入译文。
-    ///     2. 请调用方切回来源并关窗，等待松键和焦点稳定，再核对剪贴板并发送 Ctrl+V。
-    ///     3. 粘贴后按需还原原剪贴板，并释放备份。
+    ///     2. 请调用方切回来源并关窗，等待松键和焦点稳定，核对安全状态和剪贴板后发送 Ctrl+V。
+    ///     3. 原剪贴板为空或有可还原格式时恢复备份，只有应用私有格式时保留译文。
+    ///
     /// Args:
     ///     sourceWindow - 本次查词来自的顶层窗口。
     ///     sourceFocus - 取词时最后核验的原生焦点，可为 0。
@@ -39,7 +39,7 @@ public static partial class ClipboardFallback
     ///     text - 可包含换行的英文译文。
     ///     switchToSourceAndHide - 在界面线程切回来源并关窗，返回 true 表示已进入粘贴阶段。
     ///     isTerminal - 取词时是否已识别为终端。
-    ///     restoreClipboard - 默认备份并在粘贴后恢复原剪贴板，设为 false 时按普通复制写入译文。
+    ///     restoreClipboard - 默认尝试备份和恢复原剪贴板，设为 false 时按普通复制写入译文。
     ///     cancellationToken - 取消关窗前的准备，关窗后的检查和收尾继续执行。
     /// Returns:
     ///     ReplaceResult - 操作状态，以及失败时译文是否仍可手动粘贴。
@@ -47,6 +47,14 @@ public static partial class ClipboardFallback
     public static Task<ReplaceResult> ReplaceSelectionAsync(
         nint sourceWindow, nint sourceFocus, nint clipboardWindow, string text, Func<Task<bool>> switchToSourceAndHide,
         bool isTerminal = false, bool restoreClipboard = true, CancellationToken cancellationToken = default) =>
+        _replaceFromWindowAsync(sourceWindow, sourceFocus, clipboardWindow, text, switchToSourceAndHide,
+            isTerminal, restoreClipboard, cancellationToken);
+
+    // 通过托盘提供的 UIA 读取器复核粘贴焦点，同时保留无读取器的公开调用方式。
+    internal static Task<ReplaceResult> _replaceFromWindowAsync(
+        nint sourceWindow, nint sourceFocus, nint clipboardWindow, string text, Func<Task<bool>> switchToSourceAndHide,
+        bool isTerminal, bool restoreClipboard = true, CancellationToken cancellationToken = default,
+        SelectionReader? selectionReader = null) =>
         Task.Run(() =>
         {
             uint sourceProcess = _getProcess(sourceWindow);
@@ -56,17 +64,20 @@ public static partial class ClipboardFallback
                 () => _openClipboard(clipboardWindow), () => _closeClipboard(),
                 token =>
                 {
-                    ClipboardBackup? backup = _snapshot(out string? failure, token, requireRestorable: true);
-                    return (backup, failure);
+                    ClipboardBackup? backup = _snapshot(out string? failure, out bool hadFormats, token);
+                    return (backup, hadFormats, failure);
                 },
                 temporary => _writeTranslation(text, temporary), () => _clipboardOwner() == clipboardWindow,
                 _sequence, _restore, _freeBackup);
 
             return _replaceSelectionAsync(_checkTarget, clipboard, switchToSourceAndHide,
-                _waitForKeysAsync, _waitForSafeFocusAsync,
-                () => _tryGetPasteFocus(sourceWindow, sourceProcess, out nint focus) && focus == safeFocus
-                    && !PasteTriggerKeys.Any(_isPressed) && WindowsHotkey._getForegroundWindow() == sourceWindow,
-                () => _sendControlChordAsync(PasteKey), Task.Delay, restoreClipboard, cancellationToken);
+                _waitForKeysAsync, _waitForSafeFocusAsync, _canSendPaste,
+                () => _sendControlChordAsync(PasteKey, _canSendPaste), Task.Delay, restoreClipboard, cancellationToken);
+
+            // 发送 Ctrl+V 前重新核对稳定焦点、前台和触发键。
+            bool _canSendPaste() =>
+                _tryGetPasteFocus(sourceWindow, sourceProcess, out nint focus) && focus == safeFocus
+                && WindowsHotkey._getForegroundWindow() == sourceWindow && !_isTriggerKeyPressed(_isPressed);
 
             // 关窗前确认目标仍存在，并检查最后记录和当前可取得的原生焦点。
             ReplaceResult? _checkTarget()
@@ -91,24 +102,39 @@ public static partial class ClipboardFallback
                 return null;
             }
 
-            // 单独等待修饰键和 V 键松开，焦点预算在松键后开始。
+            // 等待全部修饰键和本程序的触发键松开，再开始处理焦点。
             Task<bool> _waitForKeysAsync()
             {
                 long started = Stopwatch.GetTimestamp();
-                return _waitForPasteKeysAsync(() => PasteTriggerKeys.Any(_isPressed),
+                return _waitForPasteKeysAsync(() => _isTriggerKeyPressed(_isPressed),
                     () => Stopwatch.GetElapsedTime(started), () => Task.Delay(10));
             }
 
-            // 等待原窗口重新激活，并记录发键前要复核的原生焦点。
+            // 先处理功能区焦点，再认领稳定的编辑焦点并复查 UIA 安全状态。
             async Task<bool> _waitForSafeFocusAsync()
             {
+                nint ribbonFocus = WindowsHotkey.GetFocusedWindow(sourceWindow);
+                bool inRibbon = _isRibbonFocusInSource(sourceWindow, ribbonFocus);
+                if (inRibbon && selectionReader is not null
+                    && !await selectionReader._isPasteFocusSafeAsync(sourceWindow, ribbonFocus, ribbonFocus).ConfigureAwait(false))
+                {
+                    return false;
+                }
+                bool dismissingRibbon = inRibbon && _getProcess(sourceWindow) == sourceProcess
+                    && _tryDismissRibbonKeyTips(sourceWindow, ribbonFocus);
                 long started = Stopwatch.GetTimestamp();
                 var (ready, focus) = await _waitForPasteFocusAsync(
-                    () => _tryGetPasteFocus(sourceWindow, sourceProcess, out nint current) ? current : null,
-                    sourceFocus, _isFocusInSource(sourceWindow, sourceFocus), () => Stopwatch.GetElapsedTime(started),
-                    () => Task.Delay(10)).ConfigureAwait(false);
+                    () => _tryGetPasteFocus(sourceWindow, sourceProcess, out nint current)
+                        && (!dismissingRibbon || current != 0) ? current : null,
+                    sourceFocus, !dismissingRibbon && _isFocusInSource(sourceWindow, sourceFocus),
+                    () => Stopwatch.GetElapsedTime(started), () => Task.Delay(10)).ConfigureAwait(false);
+                if (!ready || selectionReader is not null
+                    && !await selectionReader._isPasteFocusSafeAsync(sourceWindow, sourceFocus, focus).ConfigureAwait(false))
+                {
+                    return false;
+                }
                 safeFocus = focus;
-                return ready;
+                return true;
             }
         });
 
@@ -126,6 +152,7 @@ public static partial class ClipboardFallback
         }
         await ClipboardGate.WaitAsync(token).ConfigureAwait(false);
         ClipboardBackup? backup = null;
+        bool canRestoreBackup = false;
         uint writtenSequence = 0;
         bool committed = false;
         try
@@ -164,13 +191,17 @@ public static partial class ClipboardFallback
             {
                 return _replaceFailure(ReplaceStatus.FocusLost, "请松开修饰键和 V 键后重试。");
             }
-            if (!await waitForFocus().ConfigureAwait(false) || !canPaste())
+            if (!await waitForFocus().ConfigureAwait(false))
             {
                 return _replaceFailure(ReplaceStatus.FocusLost, "无法确认原窗口的输入焦点。");
             }
             if (!_ownsReplacementClipboard(clipboard, writtenSequence))
             {
                 return new(ReplaceStatus.ClipboardChanged, "剪贴板内容已变化，已停止自动粘贴。");
+            }
+            if (!canPaste())
+            {
+                return _replaceFailure(ReplaceStatus.FocusLost, "无法确认原窗口的输入焦点。");
             }
             var (pressed, released) = await sendPaste().ConfigureAwait(false);
             if (!pressed || !released)
@@ -179,7 +210,7 @@ public static partial class ClipboardFallback
                     pressed ? "请检查原窗口是否已粘贴译文。" : "原窗口未接受自动粘贴。");
             }
 
-            if (restoreClipboard)
+            if (canRestoreBackup)
             {
                 await delay(280, CancellationToken.None).ConfigureAwait(false);
                 await _restoreReplacementClipboardAsync(clipboard, backup!, writtenSequence, delay).ConfigureAwait(false);
@@ -198,7 +229,7 @@ public static partial class ClipboardFallback
                     token.ThrowIfCancellationRequested();
                     if (restoreClipboard)
                     {
-                        var (snapshot, failure) = clipboard.Snapshot(token);
+                        var (snapshot, hadFormats, failure) = clipboard.Snapshot(token);
                         if (snapshot is null)
                         {
                             preparationError = new(ReplaceStatus.ClipboardSnapshotFailed,
@@ -206,13 +237,14 @@ public static partial class ClipboardFallback
                             return true;
                         }
                         backup = snapshot;
+                        canRestoreBackup = !hadFormats || snapshot.Count != 0;
                     }
 
                     token.ThrowIfCancellationRequested();
                     var (written, changed) = clipboard.Write(restoreClipboard);
                     if (!written)
                     {
-                        if (changed && backup is not null && !clipboard.Restore(backup))
+                        if (changed && canRestoreBackup && !clipboard.Restore(backup!))
                         {
                             Trace.TraceWarning("译文写入失败后未能完整还原剪贴板。");
                         }
@@ -251,7 +283,7 @@ public static partial class ClipboardFallback
                 {
                     try
                     {
-                        if (!committed && writtenSequence != 0)
+                        if (!committed && writtenSequence != 0 && canRestoreBackup)
                         {
                             await _restoreReplacementClipboardAsync(clipboard, backup, writtenSequence, delay).ConfigureAwait(false);
                         }
@@ -273,7 +305,7 @@ public static partial class ClipboardFallback
     private static bool _ownsReplacementClipboard(ReplaceClipboardOperations clipboard, uint expectedSequence) =>
         clipboard.Sequence() == expectedSequence && clipboard.IsOwned();
 
-    // 等待粘贴相关按键松开，连续按住 500 毫秒时中止。
+    // 等待全部触发键松开，连续按住 500 毫秒时中止。
     internal static async Task<bool> _waitForPasteKeysAsync(Func<bool> keysPressed, Func<TimeSpan> elapsed, Func<Task> wait)
     {
         while (elapsed() < TimeSpan.FromMilliseconds(500))
@@ -315,15 +347,12 @@ public static partial class ClipboardFallback
         return (false, 0);
     }
 
-    // 仅使用原窗口的焦点，并排除菜单、原生密码框和终端。
+    // 仅使用原窗口的输入焦点，排除菜单、功能区、原生密码框和终端。
     private static bool _tryGetPasteFocus(nint source, uint sourceProcess, out nint focus)
     {
         focus = 0;
-        return WindowsHotkey._getForegroundWindow() == source && _isReplaceTargetAvailable(source)
-            && _getProcess(source) == sourceProcess
-            && WindowsHotkey._tryGetFocusState(source, out focus, out bool inMenu) && !inMenu
-            && (focus == 0 || _isFocusInSource(source, focus))
-            && !SelectionReader._isNativePassword(focus) && !_isTerminalSource(source, focus);
+        return _isReplaceTargetAvailable(source) && _getProcess(source) == sourceProcess
+            && _checkCopySource(source, out focus) is null;
     }
 
     // 剪贴板由其他应用短暂占用时重试，关窗前的重试可随浮窗取消。
@@ -429,7 +458,7 @@ public static partial class ClipboardFallback
 
     // 同步剪贴板操作在一次打开和关闭之间执行，便于验证失败及并发分支。
     internal sealed record ReplaceClipboardOperations(Func<bool> Open, Action Close,
-        Func<CancellationToken, (ClipboardBackup? Backup, string? Error)> Snapshot,
+        Func<CancellationToken, (ClipboardBackup? Backup, bool HadFormats, string? Error)> Snapshot,
         Func<bool, (bool Written, bool Changed)> Write, Func<bool> IsOwned, Func<uint> Sequence,
         Func<ClipboardBackup, bool> Restore, Action<ClipboardBackup> Free);
 }

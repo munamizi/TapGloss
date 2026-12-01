@@ -18,11 +18,19 @@ internal static class VirtualDesktop
     [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
     private static extern int _getDwmWindowAttribute(nint window, int attribute, out uint value, int valueSize);
 
-    // 优先由来源窗口判断桌面是否可见，来源关闭或移动后通过当前前台窗口核对桌面。
-    internal static bool _isCurrent(Guid desktopId, nint sourceWindow)
+    // 优先核对前台来源，桌面归属暂时无法确定时返回 null。
+    internal static bool? _isCurrent(Guid desktopId, nint sourceWindow)
     {
+        nint foreground = WindowsHotkey._getForegroundWindow();
+        Guid sourceDesktop = _getDesktopId(sourceWindow);
+        if (sourceWindow != 0 && sourceWindow == foreground)
+        {
+            // 桌面动画可能暂时遮蔽仍在前台的来源窗口。
+            return sourceDesktop == Guid.Empty || sourceDesktop == desktopId;
+        }
+
         IVirtualDesktopManager? manager = _getManager();
-        if (manager is not null && sourceWindow != 0 && _getDesktopId(sourceWindow) == desktopId)
+        if (manager is not null && sourceWindow != 0 && sourceDesktop == desktopId)
         {
             int result = manager._isWindowOnCurrentVirtualDesktop(sourceWindow, out bool sourceIsCurrent);
             if (result >= 0)
@@ -32,11 +40,9 @@ internal static class VirtualDesktop
             _resetOnDisconnect(result);
         }
 
-        return _getDesktopId(_foregroundWindow()) == desktopId;
+        Guid foregroundDesktop = _getDesktopId(foreground);
+        return foregroundDesktop == Guid.Empty ? null : foregroundDesktop == desktopId;
     }
-
-    [DllImport("user32.dll", EntryPoint = "GetForegroundWindow")]
-    private static extern nint _foregroundWindow();
 
     // 使用前台应用的桌面归属识别热键是否来自另一个桌面。
     internal static Guid _getDesktopId(nint window)

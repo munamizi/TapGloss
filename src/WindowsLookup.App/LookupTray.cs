@@ -116,11 +116,12 @@ internal sealed class LookupTray : IDisposable
     private static string _shortcutLabel(TranslationDirection direction) =>
         direction == TranslationDirection.ToEnglish ? EnglishShortcut : ChineseShortcut;
 
-    // 在热键来源的桌面重用浮窗，换桌面或桌面归属不明确时创建新窗口。
+    // 在同一桌面或可见的全桌面模式重用浮窗，换桌面时创建新窗口。
     private LookupWindow _lookupWindowFor(Guid desktopId, nint sourceWindow)
     {
         LookupWindow? oldWindow = _window;
-        if (oldWindow is not null && desktopId != Guid.Empty && desktopId == oldWindow.DesktopId)
+        if (oldWindow is not null && desktopId == oldWindow.DesktopId
+            && (desktopId != Guid.Empty || !VirtualDesktop._isShellCloaked(oldWindow.Handle)))
         {
             oldWindow.SourceWindow = sourceWindow;
             return oldWindow;
@@ -147,9 +148,24 @@ internal sealed class LookupTray : IDisposable
     {
         nint clipboardWindow = (_chineseHotkey ?? _englishHotkey)?.Handle ?? 0;
         if (_exiting || _disposed || _editingKey || clipboardWindow == 0
-            || _icon.IsMenuOpen || sourceWindow == _window?.Handle)
+            || _icon.IsMenuOpen)
         {
             return;
+        }
+        if (_window is { } popup && sourceWindow == popup.Handle)
+        {
+            nint original = popup.SourceWindow;
+            if (ClipboardFallback._isReplaceTargetAvailable(original) && !VirtualDesktop._isShellCloaked(original)
+                && (popup.DesktopId == Guid.Empty || VirtualDesktop._isCurrent(popup.DesktopId, original) == true))
+            {
+                ClipboardFallback._setForegroundWindow(original);
+            }
+            if (original == 0 || WindowsHotkey._getForegroundWindow() != original)
+            {
+                popup._dismiss(keepManualCopy: false);
+                return;
+            }
+            sourceWindow = original;
         }
         _currentLookup?.Cancel();
         _clearVisibleResult();
@@ -173,10 +189,10 @@ internal sealed class LookupTray : IDisposable
         try
         {
             token.ThrowIfCancellationRequested();
-            window = _lookupWindowFor(desktopId, sourceWindow);
             string? key = _apiKey;
             if (string.IsNullOrWhiteSpace(key))
             {
+                window = _lookupWindowFor(desktopId, sourceWindow);
                 window._display(anchor, "需要 DeepSeek API Key",
                     _keyLoadError ?? "右键托盘图标，选择「设置 API Key」。");
                 return;
@@ -190,6 +206,7 @@ internal sealed class LookupTray : IDisposable
                 sourceFocus, shortcut);
             SelectionCapture capture = await _captureTask;
             token.ThrowIfCancellationRequested();
+            window = _lookupWindowFor(desktopId, sourceWindow);
             selectionBounds = capture.SelectionBounds;
             if (capture.Status == CaptureStatus.NeedsManualCopy)
             {
@@ -227,8 +244,7 @@ internal sealed class LookupTray : IDisposable
             }
             LookupResult result = await translation.WaitAsync(token);
             token.ThrowIfCancellationRequested();
-            nint verifiedFocus = capture.VerifiedFocus != 0 ? capture.VerifiedFocus : sourceFocus;
-            _showResult(window, anchor, result, selectionBounds, clipboardWindow, sourceWindow, verifiedFocus,
+            _showResult(window, anchor, result, selectionBounds, clipboardWindow, sourceWindow, capture.VerifiedFocus,
                 desktopId, capture.IsTerminal);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -237,11 +253,12 @@ internal sealed class LookupTray : IDisposable
         catch (Exception ex)
         {
             Trace.TraceWarning("查词任务失败（{0}）。", ex.GetType().Name);
-            if (!token.IsCancellationRequested && window is not null)
+            if (!token.IsCancellationRequested)
             {
                 _cancelTranslation();
                 try
                 {
+                    window ??= _lookupWindowFor(desktopId, sourceWindow);
                     string message = ex is LookupException ? ex.Message : $"本次查询未完成，请再按 {shortcut} 重试。";
                     window._display(anchor, "查词失败", message, selectionBounds: selectionBounds);
                 }
@@ -381,16 +398,17 @@ internal sealed class LookupTray : IDisposable
 
         // 桌面归属可用时查询 Shell，同时拦截被 Shell 遮蔽的窗口。
         bool _canReachSourceDesktop() =>
-            !VirtualDesktop._isShellCloaked(sourceWindow)
-            && (desktopId == Guid.Empty || VirtualDesktop._isCurrent(desktopId, sourceWindow));
+            (sourceWindow == WindowsHotkey._getForegroundWindow() || !VirtualDesktop._isShellCloaked(sourceWindow))
+            && (desktopId == Guid.Empty || VirtualDesktop._isCurrent(desktopId, sourceWindow) == true);
 
         // 关窗后由托盘接收失败状态；关窗前由还在显示的卡片提示。
         async Task _completeReplacementAsync()
         {
             try
             {
-                ReplaceResult outcome = await ClipboardFallback.ReplaceSelectionAsync(sourceWindow, sourceFocus,
-                    clipboardWindow, result.Text, _switchToSourceAndHide, isTerminal, cancellationToken: token);
+                ReplaceResult outcome = await ClipboardFallback._replaceFromWindowAsync(sourceWindow, sourceFocus,
+                    clipboardWindow, result.Text, _switchToSourceAndHide, isTerminal, cancellationToken: token,
+                    selectionReader: _selection);
                 if (!hidden)
                 {
                     preHideResult.TrySetResult(switchError ?? outcome.Detail);

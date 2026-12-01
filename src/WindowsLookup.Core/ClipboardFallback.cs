@@ -26,14 +26,19 @@ public static partial class ClipboardFallback
     private const string VisualStudioLineTag = "VisualStudioEditorOperationsLineCutCopyClipboardTag";
     private const string ChromiumWebCustomData = "Chromium Web Custom MIME Data Format";
     private const string VsCodeEditorData = "vscode-editor-data";
-    private const string HostedCoreWindow = "Windows.UI.Core.CoreWindow";
     private const uint RootWindow = 2;
+    private const uint RootOwnerWindow = 3;
     private const uint InputKeyboard = 1;
     private const uint KeyUp = 2;
     private const ushort Control = 0x11;
     private const ushort CopyKey = 0x43;
+    private const ushort EscapeKey = 0x1B;
     private const ushort MenuMaskKey = 0xe8;
-    private static readonly int[] TriggerKeys = [0x10, 0x11, 0x12, 0x5B, 0x5C, 0x54, 0x52, CopyKey];
+    private static readonly int[] TriggerKeys = [0x10, 0x11, 0x12, 0x5B, 0x5C, 0x54, 0x52, CopyKey, EscapeKey, PasteKey];
+    private const int MaxRibbonDismissAttempts = 2;
+    private static readonly TimeSpan CopyFocusBudget = TimeSpan.FromMilliseconds(600);
+    private static readonly TimeSpan CopyFocusStability = TimeSpan.FromMilliseconds(30);
+    private static readonly TimeSpan RibbonDismissInterval = TimeSpan.FromMilliseconds(120);
     private static readonly HashSet<string> TerminalProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "WindowsTerminal", "WindowsTerminalPreview", "OpenConsole", "conhost", "cmd", "powershell", "pwsh",
@@ -180,12 +185,13 @@ public static partial class ClipboardFallback
     // 为查词限时，已开始的复制仍由后台收尾，其间不允许另一笔操作改动剪贴板。
     internal static async Task<SelectionCapture> _withClipboardBudgetAsync(
         Func<CancellationToken, Task<SelectionCapture>> action, CancellationToken cancellationToken,
-        string shortcutLabel = "Alt+T")
+        string shortcutLabel = "Alt+T", Func<SelectionCapture, LookupReason, SelectionCapture>? recordFailure = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!ClipboardGate.Wait(0))
         {
-            return new(CaptureStatus.Unavailable, Detail: "上一笔剪贴板操作尚未结束，请稍后重试。");
+            var busy = new SelectionCapture(CaptureStatus.Unavailable, Detail: "上一笔剪贴板操作尚未结束，请稍后重试。");
+            return recordFailure?.Invoke(busy, LookupReason.CaptureBusy) ?? busy;
         }
 
         var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -205,7 +211,8 @@ public static partial class ClipboardFallback
             catch (Exception ex)
             {
                 Trace.TraceWarning("剪贴板取词结束（{0}）。", ex.GetType().Name);
-                return new SelectionCapture(CaptureStatus.Unavailable, Detail: "剪贴板读取失败，请重试。");
+                var failed = new SelectionCapture(CaptureStatus.Unavailable, Detail: "剪贴板读取失败，请重试。");
+                return recordFailure?.Invoke(failed, LookupReason.ClipboardFallback) ?? failed;
             }
             finally
             {
@@ -221,7 +228,8 @@ public static partial class ClipboardFallback
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return new(CaptureStatus.Unavailable, Detail: $"剪贴板处理超时，请稍后再按 {shortcutLabel}。");
+            var timeout = new SelectionCapture(CaptureStatus.Unavailable, Detail: $"剪贴板处理超时，请稍后再按 {shortcutLabel}。");
+            return recordFailure?.Invoke(timeout, LookupReason.ClipboardTimeout) ?? timeout;
         }
         finally
         {
@@ -256,94 +264,280 @@ public static partial class ClipboardFallback
         ClipboardGate.Release();
     }
 
-    // 松键后备份并锁定来源焦点；发键后只按锁定的来源读取和恢复。
+    // 松键后恢复并复查编辑焦点，再按需备份剪贴板和发送一次复制。
     internal static async Task<SelectionCapture> _captureAsync(nint sourceWindow, nint clipboardWindow,
         CancellationToken cancellationToken, nint sourceFocus = 0, bool quickProbe = false,
-        Func<CancellationToken, Task<SelectionCapture>>? recheckFocus = null)
+        Func<CancellationToken, Task<SelectionCapture>>? recheckFocus = null, bool requireFocusRecheck = false)
     {
+        long startedAt = Stopwatch.GetTimestamp();
+        var recovery = new CopyFocusRecovery();
+        bool recorded = false;
         if (_isTerminalSource(sourceWindow, sourceFocus))
         {
-            return SelectionReader._terminalNeedsSelection();
+            return _finish(SelectionReader._terminalNeedsSelection(), LookupReason.TerminalBlocked);
         }
 
         for (int attempt = 0; _isTriggerKeyPressed(_isPressed); attempt++)
         {
+            if (!_isCurrentForeground(sourceWindow))
+            {
+                return _finish(_copySourceChanged(), LookupReason.SourceChanged);
+            }
             if (attempt == 75)
             {
-                return new(CaptureStatus.Unavailable, Detail: "请松开快捷键后重新取词。");
+                return _finish(_copyKeysHeld(), LookupReason.TriggerKeysHeld);
             }
             await Task.Delay(10, cancellationToken).ConfigureAwait(false);
         }
 
+        nint verifiedFocus = sourceFocus;
+        bool retriedBeforeSend = false;
+        if (await _prepareFocusAsync(requireFocusRecheck).ConfigureAwait(false) is { } prepared)
+        {
+            return prepared;
+        }
         if (clipboardWindow == 0)
         {
-            return new(CaptureStatus.Unavailable, Detail: "无法取得剪贴板，请稍后重试。");
+            return _finish(new(CaptureStatus.Unavailable, Detail: "无法取得剪贴板，请稍后重试。"),
+                LookupReason.ClipboardWindowMissing);
         }
-
-        nint verifiedFocus = sourceFocus;
-        bool rechecked = false;
-        return await _withFreshSnapshotAsync(
+        SelectionCapture result = await _withFreshSnapshotAsync(
             () => _takeSnapshotAsync(sourceWindow, clipboardWindow, cancellationToken),
             _tryCopyAsync, _freeBackup, cancellationToken).ConfigureAwait(false);
+        return recorded ? result : _finish(result, LookupReason.ClipboardSnapshotRejected);
 
-        // 返回 null 仅表示尚未发键且序列已变化，外层可重新备份。
+        // 用固定分支原因记录本次取词结果，正文只随结果返回给调用方。
+        SelectionCapture _finish(SelectionCapture result, LookupReason reason)
+        {
+            recorded = true;
+            LookupDiagnostics._record(reason, result.Status, sourceWindow, sourceFocus, startedAt, recovery.DismissCount);
+            return result;
+        }
+
+        // 选区复查期间遇到迟到的功能区时重新认领，复查直接取到选区时不打开剪贴板。
+        async Task<SelectionCapture?> _prepareFocusAsync(bool requireRecheck)
+        {
+            var (focus, result, reason, probe) = await _prepareCopyFocusAsync(requireRecheck, sourceFocus, recovery, quickProbe,
+                required => _stabilizeCopyFocusAsync(verifiedFocus, required, recovery,
+                    () => _readCopyPreparationState(sourceWindow), _dismissRibbonAsync,
+                    () => Stopwatch.GetElapsedTime(startedAt), () => Task.Delay(10, cancellationToken)),
+                () => _readCopyPreparationState(sourceWindow),
+                recheckFocus is null ? null : () => recheckFocus(cancellationToken),
+                () => _canProbeNoSelection(sourceWindow)).ConfigureAwait(false);
+            if (result is not null)
+            {
+                return _finish(result, reason);
+            }
+            verifiedFocus = focus;
+            quickProbe = probe;
+            return null;
+        }
+
+        // 每次 Esc 之前复查 UIA 的密码框和终端状态，并保留剩余焦点预算。
+        async Task<(bool Sent, SelectionCapture? Issue)> _dismissRibbonAsync(nint ribbonFocus, TimeSpan remaining)
+        {
+            if (recheckFocus is null)
+            {
+                return (false, _unverifiedFocus());
+            }
+            if (remaining <= TimeSpan.Zero)
+            {
+                return (false, null);
+            }
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(remaining);
+            try
+            {
+                SelectionCapture current = await recheckFocus(deadline.Token).ConfigureAwait(false);
+                if (_blockedInput(current) is { } blocked)
+                {
+                    return (false, blocked);
+                }
+                return (!deadline.IsCancellationRequested && _tryDismissRibbonKeyTips(sourceWindow, ribbonFocus), null);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return (false, null);
+            }
+        }
+
+        // 快照与发键终检中尚未发键的迟到功能区只允许重新恢复一次。
         async Task<SelectionCapture?> _tryCopyAsync(List<(uint Format, nint Handle)> data, uint sequence)
         {
-            if (_checkCopySource(sourceWindow, out nint focus) is { } issue)
+            bool requireRecheck = false;
+            while (true)
             {
-                return issue;
-            }
-            if (focus != verifiedFocus)
-            {
-                if (focus == 0 || rechecked || recheckFocus is null)
+                if (await _prepareFocusAsync(requireRecheck).ConfigureAwait(false) is { } prepared)
                 {
-                    return _unverifiedFocus();
+                    return prepared;
                 }
-
-                rechecked = true;
-                SelectionCapture updated = await recheckFocus(cancellationToken).ConfigureAwait(false);
-                if (_checkCopySource(sourceWindow, out nint currentFocus) is { } recheckIssue)
+                uint sourceProcess = _getProcess(sourceWindow);
+                if (sourceProcess == 0)
                 {
-                    return recheckIssue;
+                    return _finish(_copySourceChanged(), LookupReason.SourceChanged);
                 }
-                if (currentFocus != focus)
+                uint focusProcess = _getFocusProcess(sourceWindow, verifiedFocus);
+                cancellationToken.ThrowIfCancellationRequested();
+                var (focus, ribbon, issue) = _readCopyPreparationState(sourceWindow);
+                if (issue is not null)
                 {
-                    return _unverifiedFocus();
+                    return _finish(issue, LookupReason.CopySendBlocked);
                 }
-                if (_afterFocusRecheck(updated, () => _canProbeNoSelection(sourceWindow), out quickProbe) is { } result)
+                if (!ribbon)
                 {
-                    return result.Status == CaptureStatus.Selected ? result with { VerifiedFocus = focus } : result;
+                    if (focus != verifiedFocus)
+                    {
+                        return _finish(_unverifiedFocus(), LookupReason.CopySendBlocked);
+                    }
+                    if (sequence != _sequence())
+                    {
+                        return null;
+                    }
+                    var (capture, reason) = await _copyAndRestoreAsync(sourceWindow, clipboardWindow, focus,
+                        sourceProcess, focusProcess, sequence, data, quickProbe).ConfigureAwait(false);
+                    if (capture is not null)
+                    {
+                        return _finish(capture, reason);
+                    }
                 }
-                verifiedFocus = focus;
+                if (retriedBeforeSend || recovery.DismissCount != 0)
+                {
+                    return _finish(_unverifiedFocus(), LookupReason.CopySendBlocked);
+                }
+                retriedBeforeSend = true;
+                requireRecheck = true;
             }
-
-            uint sourceProcess = _getProcess(sourceWindow);
-            if (sourceProcess == 0)
-            {
-                return new(CaptureStatus.Unavailable, Detail: "来源窗口已关闭。");
-            }
-            uint contentProcess = _getContentProcess(sourceWindow, verifiedFocus, sourceProcess);
-            if (_checkCopySource(sourceWindow, out nint sendFocus) is { } finalIssue)
-            {
-                return finalIssue;
-            }
-            if (sendFocus != verifiedFocus)
-            {
-                return _unverifiedFocus();
-            }
-            if (_isTriggerKeyPressed(_isPressed))
-            {
-                return new(CaptureStatus.Unavailable, Detail: "请松开快捷键后重新取词。");
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            if (sequence != _sequence())
-            {
-                return null;
-            }
-            SelectionCapture copied = await _copyAndRestoreAsync(sourceWindow, clipboardWindow, sendFocus, sourceProcess,
-                contentProcess, sequence, data, quickProbe).ConfigureAwait(false);
-            return copied.Status == CaptureStatus.Copied ? copied with { VerifiedFocus = sendFocus } : copied;
         }
+    }
+
+    // 在最多两轮稳定和复查间闭合迟到功能区恢复，保留密码框、终端和跨窗口阻断。
+    internal static async Task<(nint Focus, SelectionCapture? Result, LookupReason Reason, bool QuickProbe)>
+        _prepareCopyFocusAsync(bool requireRecheck, nint sourceFocus, CopyFocusRecovery recovery, bool quickProbe,
+            Func<bool, Task<(nint Focus, bool Recheck, SelectionCapture? Issue, bool TimedOut)>> stabilize,
+            Func<(nint Focus, bool Ribbon, SelectionCapture? Issue)> readState,
+            Func<Task<SelectionCapture>>? recheckFocus, Func<bool> canProbeNoSelection)
+    {
+        for (int round = 0; round < 2; round++)
+        {
+            var (focus, recheck, issue, timedOut) = await stabilize(requireRecheck).ConfigureAwait(false);
+            if (issue is not null)
+            {
+                return (0, issue, timedOut ? LookupReason.StabilizeTimeout : LookupReason.StabilizeBlocked, quickProbe);
+            }
+            if (!recheck)
+            {
+                return (focus, null, default, quickProbe);
+            }
+            if (recheckFocus is null)
+            {
+                return (0, _unverifiedFocus(), LookupReason.RecheckBlocked, quickProbe);
+            }
+
+            SelectionCapture updated = await recheckFocus().ConfigureAwait(false);
+            if (_blockedInput(updated) is { } blocked)
+            {
+                return (0, blocked, LookupReason.RecheckBlocked, quickProbe);
+            }
+            var (currentFocus, ribbon, currentIssue) = readState();
+            if (currentIssue is not null)
+            {
+                return (0, currentIssue, LookupReason.RecheckBlocked, quickProbe);
+            }
+            if (round == 0 && ribbon && recovery.DismissCount < MaxRibbonDismissAttempts)
+            {
+                requireRecheck = true;
+                continue;
+            }
+            if (ribbon || currentFocus != focus)
+            {
+                return (0, _unverifiedFocus(), LookupReason.RecheckMismatch, quickProbe);
+            }
+            if (round == 0 && recovery.DismissCount > 0 && !recovery.RetriedUia && updated.FocusMovedWithinWindow)
+            {
+                recovery.RetriedUia = true;
+                requireRecheck = true;
+                continue;
+            }
+
+            bool originalFocusRetained = sourceFocus != 0 && focus == sourceFocus && recovery.DismissCount == 0;
+            SelectionCapture? result = _afterFocusRecheck(updated, canProbeNoSelection, out quickProbe, originalFocusRetained);
+            if (result?.Status == CaptureStatus.Selected)
+            {
+                return (focus, result with { VerifiedFocus = focus }, LookupReason.AfterRecheckSelected, quickProbe);
+            }
+            LookupReason reason = result?.Status == CaptureStatus.Unavailable
+                ? LookupReason.AfterRecheckUnverified : LookupReason.AfterRecheckResult;
+            return (focus, result, reason, quickProbe);
+        }
+        return (0, _unverifiedFocus(), LookupReason.RecheckMismatch, quickProbe);
+    }
+
+    // 普通焦点立即返回，恢复期两次 Esc 至少相隔 120 毫秒，编辑焦点需连续稳定 30 毫秒。
+    internal static async Task<(nint Focus, bool Recheck, SelectionCapture? Issue, bool TimedOut)>
+        _stabilizeCopyFocusAsync(nint originalFocus, bool requireRecheck, CopyFocusRecovery recovery,
+            Func<(nint Focus, bool Ribbon, SelectionCapture? Issue)> readState,
+            Func<nint, TimeSpan, Task<(bool Sent, SelectionCapture? Issue)>> dismissRibbon,
+            Func<TimeSpan> elapsed, Func<Task> wait)
+    {
+        TimeSpan deadline = elapsed() + CopyFocusBudget;
+        nint? stableFocus = null;
+        TimeSpan stableSince = TimeSpan.Zero;
+        while (elapsed() < deadline)
+        {
+            var (focus, ribbon, issue) = readState();
+            if (issue is not null)
+            {
+                return (0, false, issue, false);
+            }
+            if (!requireRecheck && !ribbon && focus == originalFocus && (recovery.DismissCount == 0 || focus != 0))
+            {
+                return (focus, false, null, false);
+            }
+            requireRecheck = true;
+
+            if (ribbon)
+            {
+                stableFocus = null;
+                if (recovery.DismissCount < MaxRibbonDismissAttempts
+                    && (recovery.DismissCount == 0 || elapsed() - recovery.LastDismissedAt >= RibbonDismissInterval))
+                {
+                    var (sent, dismissIssue) = await dismissRibbon(focus, deadline - elapsed()).ConfigureAwait(false);
+                    if (dismissIssue is not null)
+                    {
+                        return (0, false, dismissIssue, false);
+                    }
+                    if (sent)
+                    {
+                        recovery.DismissCount++;
+                        recovery.LastDismissedAt = elapsed();
+                    }
+                }
+            }
+            else if (recovery.DismissCount > 0 && focus == 0)
+            {
+                stableFocus = null;
+            }
+            else if (stableFocus != focus)
+            {
+                stableFocus = focus;
+                stableSince = elapsed();
+            }
+            else if (elapsed() - stableSince >= CopyFocusStability)
+            {
+                return (focus, true, null, false);
+            }
+
+            await wait().ConfigureAwait(false);
+        }
+        return (0, false, _unverifiedFocus(), true);
+    }
+
+    // 在整笔取词中共享 Esc 次数、最后发送时刻和额外 UIA 复查状态。
+    internal sealed class CopyFocusRecovery
+    {
+        internal int DismissCount;
+        internal TimeSpan LastDismissedAt;
+        internal bool RetriedUia;
     }
 
     // 旧备份先释放，最多等待并重取一次。发键后的任何结果都不再重试。
@@ -385,14 +579,14 @@ public static partial class ClipboardFallback
         return new(CaptureStatus.Unavailable, Detail: "剪贴板在取词前发生变化，请重试。");
     }
 
-    // 打开剪贴板后在同一线程完成备份、记录序列号和关锁。
+    // 在同一线程备份并关闭剪贴板，备份时允许同源功能区由发键前的复查处理。
     private static async Task<(List<(uint Format, nint Handle)>? Data, uint Sequence, SelectionCapture? Error)>
         _takeSnapshotAsync(nint sourceWindow, nint clipboardWindow, CancellationToken token)
     {
         for (int attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
-            if (_checkCopySource(sourceWindow, out _) is { } issue)
+            if (_readCopyFocus(sourceWindow, out _, out _) is { } issue)
             {
                 return (null, 0, issue);
             }
@@ -409,7 +603,7 @@ public static partial class ClipboardFallback
 
         try
         {
-            var data = _snapshot(out string? error, token);
+            var data = _snapshot(out string? error, out _, token);
             uint sequence = _sequence();
             if (data is not null)
             {
@@ -424,94 +618,226 @@ public static partial class ClipboardFallback
         }
     }
 
-    // 有新焦点就要求 UIA 已成功检查安全边界，直接读到的结果无需再复制。
+    // 原生焦点稳定后，明确的 UIA 焦点变动仍阻断，原控件保持不变时可容忍接口不可用。
     internal static SelectionCapture? _afterFocusRecheck(SelectionCapture capture, Func<bool> canProbeNoSelection,
-        out bool quickProbe)
+        out bool quickProbe, bool originalFocusRetained = false)
     {
+        quickProbe = false;
+        if (_blockedInput(capture) is { } blocked)
+        {
+            return blocked;
+        }
+        if (capture.FocusMovedWithinWindow)
+        {
+            return _unverifiedFocus();
+        }
         quickProbe = capture.Status == CaptureStatus.NoSelection && canProbeNoSelection();
         if (quickProbe || capture.FallbackMode == ClipboardFallbackMode.Automatic)
         {
-            return capture.AutomationFocusChecked ? null : _unverifiedFocus();
+            return capture.AutomationFocusChecked || (originalFocusRetained && capture.Status == CaptureStatus.Unavailable)
+                ? null : _unverifiedFocus();
         }
         return capture;
     }
 
-    // 前台顶层窗口、菜单和原生焦点必须仍在允许发键的状态。
+    // 复制和读回只接受原窗口的实际编辑焦点，功能区和浮动弹窗不参与。
     private static SelectionCapture? _checkCopySource(nint source, out nint focus)
     {
-        focus = 0;
-        if (!SelectionReader._isCurrentSource(source, 0))
+        SelectionCapture? issue = _readCopyFocus(source, out focus, out bool ribbon);
+        return issue ?? (ribbon ? _unverifiedFocus() : null);
+    }
+
+    // 轮询前复核顶层窗口与按键，先处理安全问题再交给焦点等待逻辑。
+    private static (nint Focus, bool Ribbon, SelectionCapture? Issue) _readCopyPreparationState(nint source)
+    {
+        if (!_isCurrentForeground(source))
         {
-            return new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+            return (0, false, _copySourceChanged());
         }
-        if (!WindowsHotkey._tryGetFocusState(source, out focus, out bool inMenu)
-            || focus != 0 && !_isFocusInSource(source, focus))
+        if (_isTriggerKeyPressed(_isPressed))
+        {
+            return (0, false, _copyKeysHeld());
+        }
+        SelectionCapture? issue = _readCopyFocus(source, out nint focus, out bool ribbon);
+        return (focus, ribbon, issue);
+    }
+
+    // 读取原生焦点与保护状态，只有同源的功能区弹窗可以进入恢复流程。
+    private static SelectionCapture? _readCopyFocus(nint source, out nint focus, out bool ribbon)
+    {
+        focus = 0;
+        ribbon = false;
+        if (!_isCurrentForeground(source))
+        {
+            return _copySourceChanged();
+        }
+        if (!WindowsHotkey._tryGetFocusState(source, out focus, out bool inMenu))
         {
             return _unverifiedFocus();
-        }
-        if (inMenu)
-        {
-            return new(CaptureStatus.Unavailable, Detail: "来源窗口正在使用菜单，请返回选区后重试。");
         }
         if (SelectionReader._isNativePassword(focus))
         {
             return new(CaptureStatus.Protected, Detail: "此控件包含受保护文本。");
         }
-        return _isTerminalSource(source, focus) ? SelectionReader._terminalNeedsSelection() : null;
+        if (_isTerminalSource(source, focus))
+        {
+            return SelectionReader._terminalNeedsSelection();
+        }
+        if (inMenu)
+        {
+            return new(CaptureStatus.Unavailable, Detail: "来源窗口正在使用菜单，请返回选区后重试。");
+        }
+        if (SelectionReader._isRibbonWindowClass(SelectionReader._getWindowClass(source)))
+        {
+            return _unverifiedFocus();
+        }
+        ribbon = _isRibbonFocusInSource(source, focus);
+        return focus == 0 || _isFocusInSource(source, focus) || ribbon ? null : _unverifiedFocus();
     }
+
+    // 在当前的同源功能区焦点上发 Esc，注入前最后复核焦点、菜单和所有触发键。
+    private static bool _tryDismissRibbonKeyTips(nint source, nint expectedFocus)
+    {
+        if (_readCopyFocus(source, out nint focus, out bool ribbon) is not null || !ribbon || focus != expectedFocus)
+        {
+            return false;
+        }
+        return _sendKeyTap(EscapeKey, () =>
+            WindowsHotkey._tryGetFocusState(source, out nint latest, out bool inMenu) && !inMenu
+            && latest == expectedFocus && _isRibbonFocusInSource(source, latest) && _isCurrentForeground(source)
+            && !_isTriggerKeyPressed(_isPressed));
+    }
+
+    // 在复查发现密码框或终端时返回对应的输入拦截结果。
+    private static SelectionCapture? _blockedInput(SelectionCapture capture) =>
+        capture.Status == CaptureStatus.Protected ? capture
+            : capture.IsTerminal ? SelectionReader._terminalNeedsSelection() : null;
+
+    // 检查发起本次取词的顶层窗口是否仍在前台。
+    private static bool _isCurrentForeground(nint source) => SelectionReader._isCurrentSource(source, 0);
+
+    // 生成来源顶层窗口切换的提示。
+    private static SelectionCapture _copySourceChanged() => new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+
+    // 生成取词快捷键尚未松开的提示。
+    private static SelectionCapture _copyKeysHeld() => new(CaptureStatus.Unavailable, Detail: "请松开快捷键后重新取词。");
 
     // 只有同一顶层窗口内的非空焦点才有资格替代原焦点。
     internal static bool _isFocusInSource(nint source, nint focus) =>
         source != 0 && focus != 0 && _getAncestor(focus, RootWindow) == source;
 
+    // 只有同一窗口树或同进程同根宿主的 Office 工具栏才可进入恢复流程。
+    internal static bool _isRibbonFocusInSource(nint source, nint focus)
+    {
+        if (source == 0 || focus == 0 || !SelectionReader._isRibbonWindowClass(SelectionReader._getWindowClass(focus)))
+        {
+            return false;
+        }
+        if (_isFocusInSource(source, focus))
+        {
+            return true;
+        }
+        uint focusProcess = _getProcess(focus);
+        return focusProcess != 0 && focusProcess == _getProcess(source) && _getAncestor(focus, RootOwnerWindow) == source;
+    }
+
     // 焦点改变后无法确认安全性，不向该控件发键。
     internal static SelectionCapture _unverifiedFocus() =>
         new(CaptureStatus.Unavailable, Detail: "来源窗口内的输入焦点已切换，请重新选中文字后重试。");
 
-    // 一旦发键，不受外层取消影响，完成按键释放和剪贴板读取与恢复。
-    private static async Task<SelectionCapture> _copyAndRestoreAsync(nint sourceWindow, nint clipboardWindow,
-        nint sourceFocus, uint sourceProcess, uint contentProcess, uint previousSequence,
+    // 只有发键终检遇到同源功能区时返回空结果，任何已尝试注入的组合键都不会重试。
+    private static async Task<(SelectionCapture? Capture, LookupReason Reason)> _copyAndRestoreAsync(nint sourceWindow, nint clipboardWindow,
+        nint sourceFocus, uint sourceProcess, uint focusProcess, uint previousSequence,
         List<(uint Format, nint Handle)> previousData, bool quickProbe)
     {
+        SelectionCapture? sendIssue = null;
+        bool ribbonBeforeSend = false;
         long sentAt = Stopwatch.GetTimestamp();
-        (bool pressed, bool released) = await _sendControlChordAsync(CopyKey).ConfigureAwait(false);
+        (bool pressed, bool released) = await _sendControlChordAsync(CopyKey, _canSendCopy).ConfigureAwait(false);
         if (!pressed)
         {
-            return new(CaptureStatus.Unavailable, Detail: "来源应用未接受复制。");
+            if (ribbonBeforeSend)
+            {
+                return (null, LookupReason.CopySendBlocked);
+            }
+            return sendIssue is not null
+                ? (sendIssue, LookupReason.CopySendBlocked)
+                : (new(CaptureStatus.Unavailable, Detail: "来源应用未接受复制。"), LookupReason.CopySendRejected);
         }
 
         TimeSpan receiveBudget = _receiveBudget(quickProbe, previousData.Count > 0);
         do
         {
+            if (!SelectionReader._isCurrentSource(sourceWindow, 0))
+            {
+                return (_copySourceChanged(), LookupReason.SourceChanged);
+            }
             uint observedSequence = _sequence();
             if (observedSequence != 0 && observedSequence != previousSequence && _openClipboard(clipboardWindow))
             {
                 try
                 {
-                    return _readAndRestore(previousSequence, observedSequence, previousData, sourceWindow, sourceFocus,
-                        sourceProcess, contentProcess, sentAt, released);
+                    SelectionCapture capture = _readAndRestore(previousSequence, observedSequence, previousData,
+                        sourceWindow, sourceFocus, sourceProcess, focusProcess, sentAt, released);
+                    LookupReason reason = capture.Status switch
+                    {
+                        CaptureStatus.Copied => LookupReason.CopyOk,
+                        CaptureStatus.NoSelection => LookupReason.CopyNoSelection,
+                        _ => LookupReason.CopyReadRejected,
+                    };
+                    return (capture, reason);
                 }
                 finally
                 {
                     _closeClipboard();
                 }
             }
-            await Task.Delay(15).ConfigureAwait(false);
+            await Task.Delay(Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds < 40 ? 3 : 15).ConfigureAwait(false);
         } while (Stopwatch.GetElapsedTime(sentAt) < receiveBudget);
-        return new(CaptureStatus.NoSelection, Detail: "来源应用没有返回新的剪贴板文字。");
+        return (new(CaptureStatus.NoSelection, Detail: "来源应用没有返回新的剪贴板文字。"), LookupReason.CopyNoSelection);
+
+        // 在实际注入前拒绝功能区和移位焦点，仅同源功能区可报告尚未发键的恢复机会。
+        bool _canSendCopy()
+        {
+            var (focus, ribbon, issue) = _readCopyPreparationState(sourceWindow);
+            sendIssue = issue;
+            if (sendIssue is not null)
+            {
+                return false;
+            }
+            if (!_isCurrentForeground(sourceWindow))
+            {
+                sendIssue = _copySourceChanged();
+            }
+            else if (_isTriggerKeyPressed(_isPressed))
+            {
+                sendIssue = _copyKeysHeld();
+            }
+            else if (ribbon)
+            {
+                ribbonBeforeSend = true;
+                return false;
+            }
+            else if (focus != sourceFocus)
+            {
+                sendIssue = _unverifiedFocus();
+            }
+            return sendIssue is null;
+        }
     }
 
     // UIA 空选区的探测短等一次，常规回退根据是否有备份为慢应用留出时间。
     internal static TimeSpan _receiveBudget(bool quickProbe, bool hasBackup) =>
         TimeSpan.FromMilliseconds(quickProbe ? 350 : hasBackup ? 1200 : 650);
 
-    // 构造指定 Ctrl 组合键的按下和释放输入。
-    private static Task<(bool Pressed, bool Released)> _sendControlChordAsync(ushort key)
+    // 在 Ctrl 组合键按下前复核目标，抬起事件始终发送以避免修饰键卡住。
+    private static Task<(bool Pressed, bool Released)> _sendControlChordAsync(ushort key, Func<bool> canSend)
     {
         Input[] down = [_key(Control, 0), _key(key, 0)];
         Input[] up = [_key(key, KeyUp), _key(Control, KeyUp)];
         int inputSize = Marshal.SizeOf<Input>();
-        return _sendChordAsync(keyUp => _sendInput(2, keyUp ? up : down, inputSize), () => Task.Delay(15));
+        return _sendChordAsync(keyUp => keyUp || canSend() ? _sendInput(2, keyUp ? up : down, inputSize) : 0,
+            () => Task.Delay(15));
     }
 
     // 保留复制流程的组合键测试入口。
@@ -549,9 +875,9 @@ public static partial class ClipboardFallback
     internal static SelectionCapture _readManualCopy(nint sourceWindow, nint clipboardWindow, uint previousSequence,
         nint sourceFocus = 0)
     {
-        if (!SelectionReader._isCurrentSource(sourceWindow, sourceFocus))
+        if (!SelectionReader._isCurrentSource(sourceWindow, sourceFocus, strictFocus: true))
         {
-            return new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+            return new(CaptureStatus.Unavailable, Detail: "来源窗口或输入焦点已切换。");
         }
         if (clipboardWindow == 0 || !_openClipboard(clipboardWindow))
         {
@@ -560,12 +886,13 @@ public static partial class ClipboardFallback
 
         try
         {
-            uint sourceProcess = _getProcess(sourceWindow);
-            SelectionCapture capture = _readFreshText(previousSequence, sourceProcess,
-                _getContentProcess(sourceWindow, sourceFocus, sourceProcess));
-            return SelectionReader._isCurrentSource(sourceWindow, sourceFocus)
-                ? capture
-                : new(CaptureStatus.Unavailable, Detail: "读取时来源窗口已切换。");
+            SelectionCapture capture = _readFreshText(previousSequence, sourceWindow, _getProcess(sourceWindow),
+                _getFocusProcess(sourceWindow, sourceFocus));
+            if (!SelectionReader._isCurrentSource(sourceWindow, sourceFocus, strictFocus: true))
+            {
+                return new(CaptureStatus.Unavailable, Detail: "读取时来源窗口已切换。");
+            }
+            return capture.Status == CaptureStatus.Copied ? capture with { VerifiedFocus = sourceFocus } : capture;
         }
         finally
         {
@@ -574,7 +901,7 @@ public static partial class ClipboardFallback
     }
 
     // 在剪贴板锁内排除旧数据和其他应用的复制，再读取新文本。
-    private static SelectionCapture _readFreshText(uint previousSequence, uint sourceProcess, uint focusProcess)
+    private static SelectionCapture _readFreshText(uint previousSequence, nint sourceWindow, uint sourceProcess, uint focusProcess)
     {
         uint currentSequence = _sequence();
         if (currentSequence == 0)
@@ -586,7 +913,7 @@ public static partial class ClipboardFallback
             return new(CaptureStatus.NeedsManualCopy) { ClipboardSequence = previousSequence };
         }
 
-        if (!_isSourceCopy(previousSequence, currentSequence, _getProcess(_clipboardOwner()), sourceProcess, focusProcess))
+        if (!_isSourceCopy(previousSequence, currentSequence, _clipboardOwner(), sourceWindow, sourceProcess, focusProcess))
         {
             return new(CaptureStatus.NeedsManualCopy, Detail: "剪贴板内容来自其他应用。")
             {
@@ -600,56 +927,59 @@ public static partial class ClipboardFallback
             : new(CaptureStatus.NeedsManualCopy, Detail: capture.Detail) { ClipboardSequence = _sequence() };
     }
 
-    // 读取和恢复共用一次剪贴板锁，避免覆盖其他应用随后复制的内容。
+    // 在一次剪贴板锁内读取并恢复，所有者明确时允许来源窗口内的焦点迁移。
     private static SelectionCapture _readAndRestore(uint previousSequence, uint observedSequence,
         List<(uint Format, nint Handle)> previousData, nint sourceWindow, nint sourceFocus,
-        uint sourceProcess, uint contentProcess, long sentAt, bool fullShortcutSent)
+        uint sourceProcess, uint focusProcess, long sentAt, bool fullShortcutSent)
     {
+        if (_checkCopySource(sourceWindow, out nint postCopyFocus) is { } issue)
+        {
+            return issue;
+        }
+
         nint clipboardOwner = _clipboardOwner();
-        uint clipboardProcess = _getProcess(clipboardOwner);
         uint currentSequence = _sequence();
-        bool sourceIsCurrent = SelectionReader._isCurrentSource(sourceWindow, sourceFocus, strictFocus: true);
-        // 没有所有者可核对时，只接受在发键后立即出现、焦点可核对且未被再次更改的新文本。
-        bool promptUnownedCopy = clipboardOwner == 0 && sourceIsCurrent && sourceFocus != 0 && fullShortcutSent
-            && _isPromptUnownedCopy(previousSequence, observedSequence, currentSequence, Stopwatch.GetElapsedTime(sentAt))
-            && _isClipboardFormatAvailable(UnicodeText);
-        if (!promptUnownedCopy && !_isSourceCopy(previousSequence, currentSequence, clipboardProcess, sourceProcess, contentProcess))
+        bool promptUnownedCopy = clipboardOwner == 0 && fullShortcutSent
+            && _isPromptUnownedCopy(previousSequence, observedSequence, currentSequence, sourceFocus, postCopyFocus,
+                Stopwatch.GetElapsedTime(sentAt)) && _isClipboardFormatAvailable(UnicodeText);
+        if (!promptUnownedCopy
+            && !_isSourceCopy(previousSequence, currentSequence, clipboardOwner, sourceWindow, sourceProcess, focusProcess))
         {
             return new(CaptureStatus.Unavailable, Detail: "无法确认剪贴板内容来自本次复制。");
         }
-
-        if (!sourceIsCurrent && !_canRestoreAfterFocusChange(clipboardOwner, sourceWindow, sourceFocus))
+        if (!_isSafeCopyResult(out _, out SelectionCapture? readIssue))
         {
-            return new(CaptureStatus.Unavailable, Detail: "输入焦点已切换，当前剪贴板的来源不明确。");
+            return readIssue!;
         }
 
-        SelectionCapture captured = new(CaptureStatus.Unavailable);
+        SelectionCapture captured;
         bool restored = false;
+        SelectionCapture? restoreIssue = null;
         try
         {
-            if (sourceIsCurrent)
+            uint clipboardProcess = _getProcess(clipboardOwner);
+            string name = _processName(sourceProcess);
+            if (!_isLineCopyEditor(name) && clipboardProcess != 0 && clipboardProcess != sourceProcess)
             {
-                string name = _processName(sourceProcess);
-                if (!_isLineCopyEditor(name) && clipboardProcess != 0 && clipboardProcess != sourceProcess)
-                {
-                    name = _processName(clipboardProcess);
-                }
-                captured = _readUnicodeText(name);
+                name = _processName(clipboardProcess);
             }
+            captured = _readUnicodeText(name);
         }
         finally
         {
-            if (SelectionReader._isCurrentSource(sourceWindow, sourceFocus, strictFocus: true)
-                || !promptUnownedCopy && _canRestoreAfterFocusChange(clipboardOwner, sourceWindow, sourceFocus))
+            if (_isSafeCopyResult(out postCopyFocus, out restoreIssue))
             {
                 restored = _restore(previousData);
             }
         }
 
-        if (!sourceIsCurrent || !SelectionReader._isCurrentSource(sourceWindow, sourceFocus, strictFocus: true))
+        if (restoreIssue is not null)
         {
-            return new(CaptureStatus.Unavailable, Detail: SelectionReader._isCurrentSource(sourceWindow, 0)
-                ? "读取时输入焦点已切换。" : "来源窗口已切换。");
+            return restoreIssue;
+        }
+        if (!SelectionReader._isCurrentSource(sourceWindow, 0))
+        {
+            return new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
         }
         if (!restored)
         {
@@ -657,60 +987,69 @@ public static partial class ClipboardFallback
         }
         return captured.Status == CaptureStatus.NeedsManualCopy
             ? captured with { ClipboardSequence = _sequence() }
-            : captured;
+            : captured with { VerifiedFocus = postCopyFocus };
+
+        // 无所有者的复制还要求原生焦点与发键时一致，包括前后都没有子句柄。
+        bool _isSafeCopyResult(out nint focus, out SelectionCapture? failure)
+        {
+            failure = _checkCopySource(sourceWindow, out focus);
+            if (failure is not null)
+            {
+                return false;
+            }
+            if (!SelectionReader._isCurrentSource(sourceWindow, 0))
+            {
+                failure = new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+            }
+            else if (promptUnownedCopy && focus != sourceFocus)
+            {
+                failure = _unverifiedFocus();
+            }
+            return failure is null;
+        }
     }
 
-    // 在剪贴板锁内核对当前序列号，允许同一次复制连续更新格式。
-    internal static bool _isSourceCopy(uint previousSequence, uint currentSequence, uint ownerProcess,
-        uint sourceProcess, uint focusProcess) =>
-        currentSequence != 0 && currentSequence != previousSequence && ownerProcess != 0
-        && (ownerProcess == sourceProcess || ownerProcess == focusProcess);
-
-    // 无所有者时要求首次观察的新序列在取得剪贴板锁后保持一致，并限制发键后的时间。
-    internal static bool _isPromptUnownedCopy(uint previousSequence, uint observedSequence, uint currentSequence,
-        TimeSpan elapsed) =>
-        currentSequence != 0 && currentSequence != previousSequence && currentSequence == observedSequence
-        && elapsed <= UnownedCopyWindow;
-
-    // 优先识别原生焦点进程，UWP 宿主的焦点不可用时尝试识别可见的 CoreWindow 子窗口。
-    private static uint _getContentProcess(nint sourceWindow, nint focus, uint sourceProcess)
+    // 在剪贴板锁内核对新序列号，并按窗口树或来源进程确认所有者。
+    private static bool _isSourceCopy(uint previousSequence, uint currentSequence, nint owner,
+        nint sourceWindow, uint sourceProcess, uint focusProcess)
     {
-        uint focusProcess = focus != 0 && _getAncestor(focus, RootWindow) == sourceWindow ? _getProcess(focus) : 0;
-        if (focusProcess != 0 && focusProcess != sourceProcess)
+        if (currentSequence == 0 || currentSequence == previousSequence || owner == 0)
         {
-            return focusProcess;
+            return false;
+        }
+        if (owner == sourceWindow || _getAncestor(owner, RootWindow) == sourceWindow)
+        {
+            return true;
         }
 
-        nint child = _findChildWindow(sourceWindow, 0, HostedCoreWindow, null);
-        if (child == 0 || !_isApplicationFrameHost(sourceProcess))
+        uint ownerProcess = _getProcess(owner);
+        if (ownerProcess == 0)
         {
-            return focusProcess;
+            return false;
+        }
+        if (ownerProcess == sourceProcess || ownerProcess == focusProcess)
+        {
+            return true;
         }
 
-        uint contentProcess = 0;
-        for (; child != 0; child = _findChildWindow(sourceWindow, child, HostedCoreWindow, null))
+        bool matched = false;
+        _enumChildWindows(sourceWindow, (child, _) =>
         {
-            if (!_isWindowVisible(child))
-            {
-                continue;
-            }
-            uint candidate = _getProcess(child);
-            if (candidate == 0 || candidate == sourceProcess)
-            {
-                continue;
-            }
-            if (contentProcess != 0 && contentProcess != candidate)
-            {
-                return focusProcess;
-            }
-            contentProcess = candidate;
-        }
-        return contentProcess != 0 ? contentProcess : focusProcess;
+            matched = _isWindowVisible(child) && _getProcess(child) == ownerProcess;
+            return !matched;
+        }, 0);
+        return matched;
     }
 
-    // 只信任 Windows UWP 宿主下的 CoreWindow，普通应用的同名子窗口不参与归属判断。
-    private static bool _isApplicationFrameHost(uint processId) =>
-        _processName(processId).Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+    // 无所有者时要求发键前后焦点一致，新序列在取锁前后不变，并限制发键后的时间。
+    internal static bool _isPromptUnownedCopy(uint previousSequence, uint observedSequence, uint currentSequence,
+        nint sourceFocus, nint postCopyFocus, TimeSpan elapsed) =>
+        sourceFocus == postCopyFocus && currentSequence != 0 && currentSequence != previousSequence
+        && currentSequence == observedSequence && elapsed <= UnownedCopyWindow;
+
+    // 只有同一窗口树下的原生焦点进程可以证明来源。
+    private static uint _getFocusProcess(nint sourceWindow, nint focus) =>
+        _isFocusInSource(sourceWindow, focus) ? _getProcess(focus) : 0;
 
     // 识别独立终端和原生控制台，焦点与前台窗口来自不同进程时也核对焦点。
     private static bool _isTerminalSource(nint sourceWindow, nint sourceFocus) =>
@@ -746,18 +1085,12 @@ public static partial class ClipboardFallback
         return processId;
     }
 
-    // 焦点切走后，同一进程可能有其他窗口，只有原控件或已退出前台的原窗口可以恢复。
-    private static bool _canRestoreAfterFocusChange(nint clipboardOwner, nint sourceWindow, nint sourceFocus) =>
-        (sourceFocus != 0 && clipboardOwner == sourceFocus)
-        || (WindowsHotkey._getForegroundWindow() != sourceWindow
-            && (clipboardOwner == sourceWindow || _getAncestor(clipboardOwner, RootWindow) == sourceWindow));
-
     // 先枚举当前格式，再读取数据，避免延迟渲染增补格式时影响枚举。
-    private static List<(uint Format, nint Handle)>? _snapshot(out string? failure, CancellationToken token,
-        bool requireRestorable = false)
+    private static List<(uint Format, nint Handle)>? _snapshot(out string? failure, out bool hadFormats,
+        CancellationToken token)
     {
         var formats = new List<(uint Format, string Label)>();
-        bool hasFormats = false;
+        hadFormats = false;
         uint format = 0;
         while (true)
         {
@@ -774,7 +1107,7 @@ public static partial class ClipboardFallback
                 break;
             }
 
-            hasFormats = true;
+            hadFormats = true;
             string label = _formatLabel(format);
             if (_isSnapshotFormat(format, label))
             {
@@ -782,13 +1115,13 @@ public static partial class ClipboardFallback
             }
         }
 
-        return _backupClipboardFormats(formats, hasFormats, requireRestorable, token, _getClipboardData,
+        return _backupClipboardFormats(formats, token, _getClipboardData,
             _dataSize, _duplicateData, _freeBackup, out failure);
     }
 
-    // 普通格式失败时继续备份，隐私标记丢失或非空剪贴板完全无法恢复时拒绝替换。
+    // 普通格式失败时继续备份，隐私标记无法备份或数据超出上限时中止。
     internal static List<(uint Format, nint Handle)>? _backupClipboardFormats(List<(uint Format, string Label)> formats,
-        bool hasFormats, bool requireRestorable, CancellationToken token, Func<uint, nint> getData,
+        CancellationToken token, Func<uint, nint> getData,
         Func<uint, nint, nuint> dataSize, Func<uint, nint, nuint, nint> duplicateData,
         Action<List<(uint Format, nint Handle)>> freeBackup, out string? failure)
     {
@@ -828,11 +1161,6 @@ public static partial class ClipboardFallback
                     failure = "未能备份原剪贴板的隐私标记。";
                     return null;
                 }
-            }
-            if (requireRestorable && hasFormats && snapshot.Count == 0)
-            {
-                failure = "原剪贴板中没有可还原的数据格式。";
-                return null;
             }
             failure = null;
             return snapshot;
@@ -1185,22 +1513,30 @@ public static partial class ClipboardFallback
         }
     }
 
-    // Ctrl+C 发送前等待修饰键、查词快捷键的主键和 C 全部松开。
+    // 检查修饰键、查词主键和复制、粘贴、退出功能区按键是否仍按住。
     internal static bool _isTriggerKeyPressed(Func<int, bool> isPressed) => TriggerKeys.Any(isPressed);
 
     // 检查虚拟键当前是否处于按下状态。
     internal static bool _isPressed(int key) => (_getAsyncKeyState(key) & 0x8000) != 0;
 
-    // 未分配虚拟键与按住的 Alt 构成组合键；若 Windows 只接受了按下，就补发释放。
-    internal static void _maskAltMenu()
+    // 用未分配虚拟键和按住的 Alt 构成组合键，避免松开 Alt 时激活菜单。
+    internal static void _maskAltMenu() => _sendKeyTap(MenuMaskKey);
+
+    // 通过可选复核后只尝试发送一次，若仅接受按下则补发抬起。
+    private static bool _sendKeyTap(ushort key, Func<bool>? canSend = null)
     {
-        Input down = _key(MenuMaskKey, 0);
-        Input up = _key(MenuMaskKey, KeyUp);
+        Input[] inputs = [_key(key, 0), _key(key, KeyUp)];
         int size = Marshal.SizeOf<Input>();
-        if (_sendInput(2, [down, up], size) == 1)
+        if (canSend is not null && !canSend())
         {
-            _sendInput(1, [up], size);
+            return false;
         }
+        uint sent = _sendInput(2, inputs, size);
+        if (sent == 1)
+        {
+            _sendInput(1, [inputs[1]], size);
+        }
+        return true;
     }
 
     /// <summary>构造一条 Windows 键盘输入记录。</summary>
@@ -1272,8 +1608,13 @@ public static partial class ClipboardFallback
     [DllImport("user32.dll", EntryPoint = "GetAncestor")]
     private static extern nint _getAncestor(nint window, uint relation);
 
-    [DllImport("user32.dll", EntryPoint = "FindWindowExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern nint _findChildWindow(nint parent, nint after, string className, string? title);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool ChildWindowCallback(nint window, nint parameter);
+
+    // 枚举来源顶层窗口下各层子窗口，可在找到目标进程后提前停止。
+    [DllImport("user32.dll", EntryPoint = "EnumChildWindows")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool _enumChildWindows(nint parent, ChildWindowCallback callback, nint parameter);
 
     [DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Interop.UIAutomationClient;
@@ -34,6 +35,9 @@ public sealed record SelectionCapture(CaptureStatus Status, string? Text = null,
     internal bool AutomationFocusChecked { get; init; }
 
     [System.Text.Json.Serialization.JsonIgnore]
+    internal bool FocusMovedWithinWindow { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
     public System.Drawing.Rectangle? SelectionBounds { get; internal init; }
 
     [System.Text.Json.Serialization.JsonIgnore]
@@ -54,7 +58,15 @@ public sealed class SelectionReader : IDisposable
     private const int IsTextPatternAvailableProperty = 30040;
     private const int TextPatternId = 10014;
     private const int EditControlType = 50004;
+    private const int MenuBarControlType = 50010;
+    private const int MenuItemControlType = 50011;
+    private const int TabItemControlType = 50019;
+    private const int ToolBarControlType = 50021;
     private const int ElementNotAvailable = unchecked((int)0x80040201);
+    private static readonly HashSet<string> RibbonWindowClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "NetUIHWND", "NetUIToolWindow", "MsoCommandBarPopup", "MsoCommandBar", "NUIScrollViewer",
+    };
     private static readonly Lazy<(IUIAutomation2 Client, IUIAutomationCacheRequest Cache, IUIAutomationTreeWalker Walker)>
         Automation = new(_createAutomation);
     private readonly SemaphoreSlim _captureGate = new(1);
@@ -114,7 +126,8 @@ public sealed class SelectionReader : IDisposable
     /// 步骤：
     ///     1. 确认来源仍在前台，并限制同时运行的读取。
     ///     2. 在后台读取 UI Automation 选区文字及可用的屏幕位置。
-    ///     3. 在允许降级时核对本次手动复制的新文本，或为合适的来源临时复制。
+    ///     3. 同窗口内已读取的选区可继续使用。需要降级时，松键后先退出同源功能区，再复查稳定焦点。
+    ///
     /// Args:
     ///     sourceWindow - 热键触发时记录的前台窗口句柄
     ///     clipboardWindow - 调用方持有的消息窗口句柄，用于恢复剪贴板
@@ -123,30 +136,35 @@ public sealed class SelectionReader : IDisposable
     ///     sourceFocus - 热键触发时的焦点控件句柄，0 表示进入读取时再获取。
     ///     shortcutLabel - 剪贴板超时时提示的快捷键，默认 Alt+T
     /// Returns:
-    ///     SelectionCapture - 选中文字、可用的位置和最后核验的焦点，或相应的失败状态。
+    ///     SelectionCapture - 选中文字、可用的位置和粘贴时可用的焦点，0 表示需要重新核验。
     /// </summary>
     public async Task<SelectionCapture> CaptureAsync(nint sourceWindow, nint clipboardWindow,
         CancellationToken cancellationToken = default, uint previousManualSequence = 0, nint sourceFocus = 0,
         string shortcutLabel = "Alt+T")
     {
         cancellationToken.ThrowIfCancellationRequested();
+        long startedAt = Stopwatch.GetTimestamp();
+        nint readFocus = sourceFocus;
         if (!_isCurrentSource(sourceWindow, 0))
         {
-            return new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+            return _finish(new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。"), LookupReason.SourceChanged);
         }
-        nint readFocus = WindowsHotkey.GetFocusedWindow(sourceWindow);
+        readFocus = WindowsHotkey.GetFocusedWindow(sourceWindow);
         bool focusMoved = sourceFocus != 0 && readFocus != sourceFocus;
-        if (focusMoved && (previousManualSequence != 0 || !ClipboardFallback._isFocusInSource(sourceWindow, readFocus)))
-        {
-            return new(CaptureStatus.Unavailable, Detail: "来源窗口内的输入焦点已切换。");
-        }
         if (_isNativePassword(readFocus))
         {
-            return new(CaptureStatus.Protected, Detail: "此控件包含受保护文本。");
+            return _finish(_protectedSelection(), LookupReason.EntryProtected);
+        }
+        bool startedInRibbon = ClipboardFallback._isRibbonFocusInSource(sourceWindow, readFocus);
+        if (readFocus != 0 && !ClipboardFallback._isFocusInSource(sourceWindow, readFocus)
+                && (previousManualSequence != 0 || !startedInRibbon)
+            || focusMoved && previousManualSequence != 0)
+        {
+            return _finish(ClipboardFallback._unverifiedFocus(), LookupReason.EntryUnverified);
         }
         if (!_captureGate.Wait(0))
         {
-            return new(CaptureStatus.Unavailable, Detail: "正在读取上一处选区。");
+            return _finish(new(CaptureStatus.Unavailable, Detail: "正在读取上一处选区。"), LookupReason.CaptureBusy);
         }
 
         try
@@ -154,42 +172,110 @@ public sealed class SelectionReader : IDisposable
             SelectionCapture capture = await _readAutomationAsync(sourceWindow, cancellationToken).ConfigureAwait(false);
             if (!_isCurrentSource(sourceWindow, 0))
             {
-                return new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+                return _finish(new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。"), LookupReason.SourceChanged);
             }
 
+            if (capture.Status == CaptureStatus.Protected)
+            {
+                return _finish(capture, LookupReason.UiaProtected);
+            }
+            nint currentFocus = WindowsHotkey.GetFocusedWindow(sourceWindow);
+            bool currentlyInRibbon = ClipboardFallback._isRibbonFocusInSource(sourceWindow, currentFocus);
+            if (capture.Status == CaptureStatus.Selected)
+            {
+                SelectionCapture confirmed = _confirmSelectedFocus(capture, readFocus, currentFocus,
+                    currentlyInRibbon || currentFocus == 0 || ClipboardFallback._isFocusInSource(sourceWindow, currentFocus),
+                    _isNativePassword(currentFocus), _isCurrentSource(sourceWindow, 0), currentlyInRibbon);
+                LookupReason reason = confirmed.Status switch
+                {
+                    CaptureStatus.Selected when capture.FocusMovedWithinWindow || currentlyInRibbon => LookupReason.UiaSelectedRibbonRetained,
+                    CaptureStatus.Selected => LookupReason.UiaSelected,
+                    CaptureStatus.Protected => LookupReason.UiaProtected,
+                    _ => LookupReason.UiaFocusUnverified,
+                };
+                return _finish(confirmed, reason);
+            }
+            if (_isNativePassword(currentFocus))
+            {
+                return _finish(_protectedSelection(), LookupReason.UiaProtected);
+            }
+            if (capture.IsTerminal || capture.Status == CaptureStatus.TooLong)
+            {
+                return _finish(capture, capture.IsTerminal ? LookupReason.TerminalBlocked : LookupReason.UiaWithoutSelection);
+            }
+
+            bool restoreRibbon = previousManualSequence == 0 && (startedInRibbon || currentlyInRibbon);
             bool quickProbe = capture.Status == CaptureStatus.NoSelection
                 && (previousManualSequence != 0 || ClipboardFallback._canProbeNoSelection(sourceWindow));
-            bool useClipboard = quickProbe || capture.FallbackMode == ClipboardFallbackMode.Automatic;
-            if ((!useClipboard || previousManualSequence != 0) && !_isCurrentSource(sourceWindow, readFocus, strictFocus: true))
+            bool useClipboard = restoreRibbon || quickProbe || capture.FallbackMode == ClipboardFallbackMode.Automatic;
+            if (previousManualSequence != 0 && !_isCurrentSource(sourceWindow, readFocus, strictFocus: true))
             {
-                return new(CaptureStatus.Unavailable, Detail: "读取时输入焦点已切换。");
+                return _finish(_automationFocusChanged(), LookupReason.UiaFocusUnverified);
             }
             if (!useClipboard)
             {
-                return capture.Status == CaptureStatus.Selected ? capture with { VerifiedFocus = readFocus } : capture;
-            }
-            if (focusMoved && !capture.AutomationFocusChecked)
-            {
-                return ClipboardFallback._unverifiedFocus();
+                return _finish(capture, LookupReason.UiaWithoutSelection);
             }
 
             SelectionCapture fallback = await ClipboardFallback._withClipboardBudgetAsync(
                 token => previousManualSequence != 0
-                    ? Task.FromResult(ClipboardFallback._readManualCopy(
-                        sourceWindow, clipboardWindow, previousManualSequence, readFocus))
+                    ? Task.FromResult(_finish(ClipboardFallback._readManualCopy(
+                        sourceWindow, clipboardWindow, previousManualSequence, readFocus), LookupReason.ManualCopy))
                     : ClipboardFallback._captureAsync(sourceWindow, clipboardWindow, token, readFocus, quickProbe,
-                        recheckFocus: retryToken => _readAutomationAsync(sourceWindow, retryToken)),
-                cancellationToken, shortcutLabel).ConfigureAwait(false);
+                        recheckFocus: retryToken => _readAutomationAsync(sourceWindow, retryToken),
+                        requireFocusRecheck: restoreRibbon || capture.FocusMovedWithinWindow || currentFocus != readFocus
+                            || focusMoved && !capture.AutomationFocusChecked),
+                cancellationToken, shortcutLabel, _finish).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            return fallback.Status is CaptureStatus.Selected or CaptureStatus.Copied
-                ? fallback with { VerifiedFocus = fallback.VerifiedFocus != 0 ? fallback.VerifiedFocus : readFocus }
-                : fallback;
+            return fallback;
         }
         finally
         {
             _captureGate.Release();
         }
+
+        // 记录取词结果的固定分支码和原生窗口状态，正文仅返回调用方。
+        SelectionCapture _finish(SelectionCapture result, LookupReason reason)
+        {
+            LookupDiagnostics._record(reason, result.Status, sourceWindow, readFocus, startedAt);
+            return result;
+        }
     }
+
+    // 同源选区可保留，功能区或已移动的焦点交给粘贴流程重新认领。
+    internal static SelectionCapture _confirmSelectedFocus(SelectionCapture capture, nint readFocus, nint currentFocus,
+        bool focusInSource, bool nativePassword, bool sourceIsCurrent, bool ribbonFocus = false)
+    {
+        if (!sourceIsCurrent)
+        {
+            return new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
+        }
+        if (nativePassword)
+        {
+            return _protectedSelection();
+        }
+        if (!focusInSource)
+        {
+            return _automationFocusChanged();
+        }
+        return capture with
+        {
+            VerifiedFocus = currentFocus == readFocus && !capture.FocusMovedWithinWindow && !ribbonFocus ? readFocus : 0,
+        };
+    }
+
+    // 粘贴前复查 UIA 密码和终端状态，只有焦点改变时才要求 UIA 成功核验。
+    internal async Task<bool> _isPasteFocusSafeAsync(nint sourceWindow, nint sourceFocus, nint pasteFocus)
+    {
+        SelectionCapture capture = await _readAutomationAsync(sourceWindow, CancellationToken.None).ConfigureAwait(false);
+        return _canPasteAfterAutomationCheck(capture, sourceFocus, pasteFocus);
+    }
+
+    // 原生焦点保持一致时允许 UIA 不可用，密码框和终端始终阻止粘贴。
+    internal static bool _canPasteAfterAutomationCheck(SelectionCapture capture, nint sourceFocus, nint pasteFocus) =>
+        !capture.IsTerminal && capture.Status != CaptureStatus.Protected
+        && (sourceFocus == pasteFocus || !capture.FocusMovedWithinWindow
+            && (capture.AutomationFocusChecked || capture.Status == CaptureStatus.Selected));
 
     // 在取词和恢复之间核对前台窗口及可取得的原生焦点。
     internal static bool _isCurrentSource(nint sourceWindow, nint sourceFocus, bool strictFocus = false) =>
@@ -294,6 +380,11 @@ public sealed class SelectionReader : IDisposable
     internal static SelectionCapture _readSelection(nint sourceWindow)
     {
         var elements = new List<IUIAutomationElement>();
+        bool sourceChanged = false;
+        bool focusChanged = false;
+        bool passwordFocused = false;
+        bool startedInRibbon = false;
+        nint initialNativeFocus = WindowsHotkey.GetFocusedWindow(sourceWindow);
         try
         {
             var (client, cache, walker) = Automation.Value;
@@ -302,22 +393,106 @@ public sealed class SelectionReader : IDisposable
             {
                 return _automationUnavailable(null);
             }
+            string initialClass = focused.CachedClassName ?? "";
+            int initialControlType = focused.CachedControlType;
+            startedInRibbon = _isRibbonWindowClass(initialClass)
+                || _canKeepSelectionAfterFocusMove(false, initialClass, initialControlType,
+                    ClipboardFallback._isRibbonFocusInSource(sourceWindow, initialNativeFocus),
+                    focused.CachedIsPassword != 0);
             bool numberedTerminalName = ClipboardFallback._isVsCodeEditor(sourceWindow);
-            return _scanFocusChain(focused, element => _track(walker.GetParentElementBuildCache(element, cache)),
+            SelectionCapture capture = _scanFocusChain(focused,
+                element => _track(walker.GetParentElementBuildCache(element, cache)),
                 (element, depth) => _isAutomationTerminal(element, depth == 0, numberedTerminalName),
-                _readAutomationElement, () =>
+                _readAutomationElement, _isStillFocused);
+            if (passwordFocused)
+            {
+                return _protectedSelection();
+            }
+            if (capture.Status is CaptureStatus.Protected or CaptureStatus.TooLong || capture.IsTerminal)
+            {
+                return capture;
+            }
+            if (sourceChanged || !_isCurrentSource(sourceWindow, 0))
+            {
+                return _automationFocusChanged();
+            }
+            if (focusChanged)
+            {
+                capture = capture.Status == CaptureStatus.Selected
+                    ? capture with { FocusMovedWithinWindow = true }
+                    : _automationFocusChanged(sameSource: true);
+            }
+            return _markInitialRibbonFallback(capture, startedInRibbon);
+
+            // 保留同窗口功能区过渡中的已读选区，发现密码框或跨窗口时中止。
+            bool _isStillFocused(bool selectionRead)
+            {
+                if (!_tryReadNativeFocus(out _, out _, out _))
                 {
-                    if (sourceWindow != WindowsHotkey._getForegroundWindow())
+                    focusChanged = true;
+                    return false;
+                }
+
+                try
+                {
+                    IUIAutomationElement? current = _track(client.GetFocusedElement());
+                    if (current is null)
+                    {
+                        return _retainThroughTransientFocus(selectionRead);
+                    }
+
+                    focusChanged = client.CompareElements(focused, current) == 0;
+                    passwordFocused = focusChanged ? current.CurrentIsPassword != 0 : focused.CachedIsPassword != 0;
+                    if (passwordFocused)
                     {
                         return false;
                     }
-                    IUIAutomationElement? current = _track(client.GetFocusedElement());
-                    return current is not null && client.CompareElements(focused, current) != 0;
-                });
+                    if (!_tryReadNativeFocus(out _, out bool inMenu, out bool nativeInRibbon))
+                    {
+                        focusChanged = true;
+                        return false;
+                    }
+                    return !focusChanged || nativeInRibbon
+                        || _canKeepSelectionAfterFocusMove(inMenu, current.CurrentClassName,
+                            current.CurrentControlType, focusInSource: true, isPassword: false);
+                }
+                catch (COMException error) when (error.HResult == ElementNotAvailable)
+                {
+                    return _retainThroughTransientFocus(selectionRead);
+                }
+            }
+
+            // 重新读取原窗口内的原生焦点，拒绝密码框和无关弹窗。
+            bool _tryReadNativeFocus(out nint nativeFocus, out bool inMenu, out bool nativeInRibbon)
+            {
+                nativeFocus = 0;
+                inMenu = false;
+                nativeInRibbon = false;
+                sourceChanged = !_isCurrentSource(sourceWindow, 0);
+                if (sourceChanged || !WindowsHotkey._tryGetFocusState(sourceWindow, out nativeFocus, out inMenu))
+                {
+                    return false;
+                }
+                passwordFocused = _isNativePassword(nativeFocus);
+                nativeInRibbon = ClipboardFallback._isRibbonFocusInSource(sourceWindow, nativeFocus);
+                return !passwordFocused && (nativeInRibbon || nativeFocus == 0
+                    || ClipboardFallback._isFocusInSource(sourceWindow, nativeFocus));
+            }
+
+            // UIA 暂无元素时重新核对原生焦点，保留文本但让粘贴重新认领目标。
+            bool _retainThroughTransientFocus(bool selectionRead)
+            {
+                focusChanged = true;
+                bool safeSource = _tryReadNativeFocus(out nint focus, out bool inMenu, out bool nativeInRibbon);
+                return _canRetainTransientSelection(selectionRead, safeSource, inMenu, nativeInRibbon,
+                    focus != 0 && focus == initialNativeFocus);
+            }
         }
         catch (Exception error) when (error is COMException or InvalidOperationException)
         {
-            return _automationUnavailable(_automationErrorDetail(error));
+            return _isCurrentSource(sourceWindow, 0)
+                ? _markInitialRibbonFallback(_automationUnavailable(_automationErrorDetail(error)), startedInRibbon)
+                : _automationFocusChanged();
         }
         finally
         {
@@ -338,6 +513,22 @@ public sealed class SelectionReader : IDisposable
         }
     }
 
+    // 只有已读到选区且原生焦点归属安全，才容忍同窗口菜单或短暂不可用的 UIA 焦点。
+    internal static bool _canRetainTransientSelection(bool selectionRead, bool safeSource, bool inMenu,
+        bool nativeInRibbon, bool sameNativeFocus) =>
+        selectionRead && safeSource && (inMenu || nativeInRibbon || sameNativeFocus);
+
+    // 初始功能区的空读结果进入松键恢复，保留受保护、终端和过长等终止结果。
+    internal static SelectionCapture _markInitialRibbonFallback(SelectionCapture capture, bool startedInRibbon) =>
+        startedInRibbon && !capture.IsTerminal && capture.Status is (CaptureStatus.NoSelection or CaptureStatus.Unavailable)
+            ? capture with
+            {
+                FallbackMode = ClipboardFallbackMode.Automatic,
+                FocusMovedWithinWindow = true,
+                AutomationFocusChecked = false,
+            }
+            : capture;
+
     // UIA 统一通过 COM 错误码区分控件失效与接口不可访问。
     private static string _automationErrorDetail(Exception error) => error.HResult == ElementNotAvailable
         ? "来源控件已关闭或切换。" : "来源应用的选区接口不可访问。";
@@ -353,7 +544,7 @@ public sealed class SelectionReader : IDisposable
 
     // 即使已取得选区，也检查剩余祖先以识别内嵌终端。
     internal static SelectionCapture _scanFocusChain<T>(T focused, Func<T, T?> getParent,
-        Func<T, int, bool> isTerminal, Func<T, bool, SelectionCapture?> readElement, Func<bool> isStillFocused)
+        Func<T, int, bool> isTerminal, Func<T, bool, SelectionCapture?> readElement, Func<bool, bool> isStillFocused)
         where T : class
     {
         bool terminal = false;
@@ -398,7 +589,7 @@ public sealed class SelectionReader : IDisposable
                         {
                             // 已读取选区时保留文本，粘贴前仍会检查当时可访问的焦点与祖先。
                         }
-                        return isStillFocused() ? capture! with { IsTerminal = terminal } : _automationFocusChanged();
+                        return isStillFocused(true) ? capture! with { IsTerminal = terminal } : _automationFocusChanged();
                     case not null:
                         return capture!;
                 }
@@ -412,7 +603,7 @@ public sealed class SelectionReader : IDisposable
             {
                 return _terminalNeedsSelection();
             }
-            if (!isStillFocused())
+            if (!isStillFocused(false))
             {
                 return _automationFocusChanged();
             }
@@ -436,7 +627,7 @@ public sealed class SelectionReader : IDisposable
     {
         if (element.CachedIsPassword != 0)
         {
-            return new(CaptureStatus.Protected, Detail: "此控件包含受保护文本。");
+            return _protectedSelection();
         }
         if (!readText || element.GetCachedPropertyValue(IsTextPatternAvailableProperty) is not true)
         {
@@ -552,13 +743,34 @@ public sealed class SelectionReader : IDisposable
             || name.AsSpan(index).StartsWith(" 环境已过时，", StringComparison.Ordinal));
     }
 
-    // UIA 焦点变化时丢弃原控件结果。
-    private static SelectionCapture _automationFocusChanged() =>
-        new(CaptureStatus.Unavailable, Detail: "读取时输入焦点已切换。");
+    // 菜单模式或功能区可以暂时接管同窗口的焦点，密码框和其他窗口不能保留原选区。
+    internal static bool _canKeepSelectionAfterFocusMove(bool inMenu, string? className, int controlType,
+        bool focusInSource, bool isPassword) =>
+        focusInSource && !isPassword && (inMenu || _isRibbonWindowClass(className)
+            || controlType is MenuBarControlType or MenuItemControlType or TabItemControlType or ToolBarControlType);
+
+    // 匹配 Office 功能区、浮动迷你工具栏和命令栏的宿主窗口类。
+    internal static bool _isRibbonWindowClass(string? name) =>
+        name is not null && RibbonWindowClasses.Contains(name);
+
+    // 同窗口焦点变化允许松键后重验，跨窗口仍直接失败。
+    internal static SelectionCapture _automationFocusChanged(bool sameSource = false) =>
+        new(CaptureStatus.Unavailable, Detail: "读取时输入焦点已切换。")
+        {
+            FallbackMode = sameSource ? ClipboardFallbackMode.Automatic : ClipboardFallbackMode.None,
+            FocusMovedWithinWindow = sameSource,
+        };
+
+    // 密码控件不进入剪贴板降级。
+    private static SelectionCapture _protectedSelection() =>
+        new(CaptureStatus.Protected, Detail: "此控件包含受保护文本。");
 
     // 终端没有 UIA 选区时停止，不发送可能中断命令的 Ctrl+C。
     internal static SelectionCapture _terminalNeedsSelection() =>
-        new(CaptureStatus.Unavailable, Detail: "终端没有提供可读取的选区。为避免中断命令，已停止自动复制。");
+        new(CaptureStatus.Unavailable, Detail: "终端没有提供可读取的选区。为避免中断命令，已停止自动复制。")
+        {
+            IsTerminal = true,
+        };
 
     // UIA 无法取得结果时交给剪贴板，取词入口会再次核对来源，复制前会复查原生密码框。
     internal static SelectionCapture _automationUnavailable(string? detail) =>
