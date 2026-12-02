@@ -83,6 +83,7 @@ internal sealed class SelectionAutomationWorker : IDisposable
                 AutomationFocusChecked = reply.AutomationFocusChecked,
                 FocusMovedWithinWindow = reply.FocusMovedWithinWindow,
                 IsTerminal = reply.IsTerminal,
+                FocusedElementClass = reply.FocusedElementClass,
             };
         }
         catch (OperationCanceledException)
@@ -198,7 +199,8 @@ internal sealed class SelectionAutomationWorker : IDisposable
                 : new(CaptureStatus.Unavailable, Detail: "来源窗口已切换。");
             Console.WriteLine(JsonSerializer.Serialize(
                 new SelectionReply(capture.Status, capture.Text, capture.Detail, capture.SelectionBounds,
-                    capture.FallbackMode, capture.AutomationFocusChecked, capture.FocusMovedWithinWindow, capture.IsTerminal)));
+                    capture.FallbackMode, capture.AutomationFocusChecked, capture.FocusMovedWithinWindow, capture.IsTerminal,
+                    capture.FocusedElementClass)));
         }
     }
 
@@ -221,5 +223,6 @@ internal sealed class SelectionAutomationWorker : IDisposable
     }
 
     private sealed record SelectionReply(CaptureStatus Status, string? Text, string? Detail, Rectangle? Bounds,
-        ClipboardFallbackMode FallbackMode, bool AutomationFocusChecked, bool FocusMovedWithinWindow, bool IsTerminal);
+        ClipboardFallbackMode FallbackMode, bool AutomationFocusChecked, bool FocusMovedWithinWindow, bool IsTerminal,
+        string? FocusedElementClass);
 }

@@ -169,16 +169,25 @@ internal static class Program
             && !SelectionReader._canRetainTransientSelection(true, true, false, false, false),
             "UIA 瞬态失焦只保留同源、安全且已获取的选区。");
 
-        SelectionCapture noSelection = new(CaptureStatus.NoSelection) { AutomationFocusChecked = true };
+        SelectionCapture noSelection = new(CaptureStatus.NoSelection)
+        {
+            AutomationFocusChecked = true,
+            FocusedElementClass = "NetUIHWND",
+        };
         SelectionCapture ribbonEmpty = SelectionReader._markInitialRibbonFallback(noSelection,
             SelectionReader._isRibbonWindowClass("NetUIHWND"));
+        SelectionCapture canvasEmpty = SelectionReader._markInitialRibbonFallback(noSelection,
+            SelectionReader._isRibbonWindowClass("OneNote::DocumentCanvas"));
         _check(ribbonEmpty is { FallbackMode: ClipboardFallbackMode.Automatic, FocusMovedWithinWindow: true,
                 AutomationFocusChecked: false }
-            && SelectionReader._markInitialRibbonFallback(noSelection, false) == noSelection,
-            "初始功能区的空读结果应进入恢复，而正文空选区保持原判定。");
+            && canvasEmpty == noSelection
+            && ClipboardFallback._afterFocusRecheck(canvasEmpty, () => true, out bool probe) is null && probe,
+            "Win32 正文焦点应继续探测剪贴板，即使 UIA 初始节点是功能区。");
         _check(SelectionReader._markInitialRibbonFallback(password, true) == password
             && SelectionReader._markInitialRibbonFallback(empty, true) == empty,
             "初始功能区不能取消密码或终端保护。");
+
+        _testStableChildFocus();
 
         SelectionCapture unavailableAutomation = SelectionReader._automationUnavailable(null);
         _check(SelectionReader._canPasteAfterAutomationCheck(unavailableAutomation, 0, 0),
@@ -311,7 +320,68 @@ internal static class Program
         }
     }
 
-    // 验证取词诊断轮转，并拒绝把带空白、换行或字段分隔符的文本当成窗口类名。
+    // 验证独立子控件的 UIA 瞬态变动可通过非选区复查，其他焦点变化继续阻断。
+    private static void _testStableChildFocus()
+    {
+        const int window = 40;
+        const int canvas = 41;
+        const string canvasClass = "OneNote::DocumentCanvas";
+        const int edit = 50004;
+        const int menuItem = 50011;
+        const int text = 50020;
+        const int toolBar = 50021;
+        const int document = 50030;
+        (string InitialClass, int InitialType, string? CurrentClass, int CurrentType)[] transitions =
+        [
+            (canvasClass, document, null, 0),
+            (canvasClass, document, "NetUIToolWindow", 0),
+            (canvasClass, document, "FloatingToolbar", toolBar),
+            (canvasClass, document, canvasClass, document),
+            ("", text, "", text),
+            (canvasClass, document, "", text),
+            ("", text, canvasClass, document),
+            ("NetUIHWND", toolBar, canvasClass, document),
+            ("MenuNode", menuItem, canvasClass, document),
+        ];
+        foreach (var (initialClass, initialType, currentClass, currentType) in transitions)
+        {
+            SelectionCapture capture = SelectionReader._scanFocusChain("canvas", _ => null, (_, _) => false,
+                (_, _) => null, selectionRead => !selectionRead && SelectionReader._canVerifyStableChildFocus(
+                    window, canvas, canvas, true, false, false, canvasClass, initialClass, initialType, currentClass, currentType));
+            _check(capture is { Status: CaptureStatus.Unavailable, AutomationFocusChecked: true, FocusMovedWithinWindow: false }
+                && ClipboardFallback._afterFocusRecheck(capture, () => false, out _) is null,
+                $"稳定画布中的 UIA 节点变化应通过剪贴板复查：[{initialClass}] -> [{currentClass ?? "不可用"}]。");
+        }
+
+        const string chromeClass = "Chrome_WidgetWin_1";
+        _check(!SelectionReader._canVerifyStableChildFocus(window, window, window, true, false, false,
+                   chromeClass, chromeClass, document, chromeClass, document)
+            && !SelectionReader._canVerifyStableChildFocus(window, 0, 0, true, false, false,
+                "", "", text, "", text)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas + 1, true, false, false,
+                canvasClass, "NetUIHWND", toolBar, canvasClass, document),
+            "顶层共用句柄、无焦点句柄或原生焦点换了控件时仍应拒绝。");
+        _check(!SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, true, false,
+                   canvasClass, canvasClass, document, "", text)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, true,
+                canvasClass, canvasClass, document, "", text)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, false, false, false,
+                canvasClass, canvasClass, document, "", text),
+            "进入原生菜单或功能区、安全校验失败时应拒绝。");
+        _check(!SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                   canvasClass, canvasClass, document, "OtherEdit", edit)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                canvasClass, canvasClass, document, "", edit)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                canvasClass, "", text, canvasClass, edit)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                canvasClass, "NetUIHWND", toolBar, "OtherEdit", edit)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                "OtherHost", canvasClass, document, "", text),
+            "切到未知编辑框或类名与实际画布宿主不匹配时应拒绝。");
+    }
+
+    // 验证取词诊断轮转，并过滤可注入字段的原生与 UIA 类名。
     private static void _testLookupDiagnostics(string directory)
     {
         string root = Path.Combine(directory, "lookup-diagnostic-" + Guid.NewGuid().ToString("N"));
@@ -323,22 +393,30 @@ internal static class Program
             File.WriteAllBytes(path, previous);
             File.WriteAllText(path + ".old", "old-generation");
             LookupDiagnostics._write(root, LookupReason.UiaSelectedRibbonRetained, CaptureStatus.Selected,
-                "OneNote", "OneNote::DocumentCanvas", "NetUIToolWindow", false, 2, 181);
+                "OneNote", "OneNote::DocumentCanvas", "NetUIToolWindow", false, 2, 181,
+                "NetUIHWND", uiaChecked: true, uiaMoved: false);
 
             const string privateText = "private-selection translation-secret";
             LookupDiagnostics._write(root, LookupReason.AfterRecheckUnverified, CaptureStatus.Unavailable,
-                privateText, "forged-field=value", "window-title\r\nclipboard-secret", true, 0, 42);
+                privateText, "forged-field=value", "window-title\r\nclipboard-secret", true, 0, 42,
+                "NetUIHWND\r\nuiaForged=clipboard-secret", uiaMoved: true);
+            LookupDiagnostics._write(root, LookupReason.EntryUnverified, CaptureStatus.Unavailable,
+                "", "", "", false, 0, 1);
             string[] lines = File.ReadAllLines(path);
             _check(File.ReadAllBytes(path + ".old").SequenceEqual(previous)
-                && new FileInfo(path).Length < LookupDiagnostics.MaxLogBytes && lines.Length == 2,
+                && new FileInfo(path).Length < LookupDiagnostics.MaxLogBytes && lines.Length == 3,
                 "诊断超出上限时应完整轮转，仅保留一份上代日志。");
             _check(lines[0].Contains("reason=uia-selected-ribbon-retained", StringComparison.Ordinal)
                 && lines[0].Contains("sourceClass=OneNote initialFocusClass=OneNote::DocumentCanvas finalFocusClass=NetUIToolWindow",
                     StringComparison.Ordinal)
-                && lines[0].Contains("dismissCount=2 elapsedMs=181", StringComparison.Ordinal)
+                && lines[0].EndsWith("dismissCount=2 elapsedMs=181 uiaClass=NetUIHWND uiaChecked=True uiaMoved=False",
+                    StringComparison.Ordinal)
                 && lines[1].Contains("sourceClass=- initialFocusClass=- finalFocusClass=-", StringComparison.Ordinal)
-                && !lines[1].Contains("secret", StringComparison.Ordinal) && !lines[1].Contains("forged", StringComparison.Ordinal),
-                "日志只保留固定字段和有效原生类名，正文或追加字段不会写入。");
+                && lines[1].EndsWith("uiaClass=- uiaChecked=False uiaMoved=True", StringComparison.Ordinal)
+                && !lines[1].Contains("secret", StringComparison.OrdinalIgnoreCase)
+                && !lines[1].Contains("forged", StringComparison.OrdinalIgnoreCase)
+                && lines[2].EndsWith("uiaClass=- uiaChecked=False uiaMoved=False", StringComparison.Ordinal),
+                "日志应写入固定的 UIA 字段，过滤注入内容，并为无 UIA 结果的记录填入默认值。");
         }
         finally
         {
@@ -868,7 +946,8 @@ internal static class Program
         using var reader = new SelectionAutomationWorker(executable, TimeSpan.FromMilliseconds(750));
         SelectionCapture first = await reader._readAsync(0, CancellationToken.None);
         _check(int.TryParse(first.Text, out int firstPid), "选区进程应返回测试进程号。");
-        _check(first.FocusMovedWithinWindow, "选区进程的焦点变化标记应随响应传回主进程。");
+        _check(first.FocusMovedWithinWindow && first.FocusedElementClass == "NetUIHWND",
+            "选区进程应向主进程传回焦点变化标记和诊断类名。");
         using var process = Process.GetProcessById(firstPid);
         SelectionCapture second = await reader._readAsync(0, CancellationToken.None);
         _check(second.Text == first.Text, "空闲时间内应继续复用选区进程。");
@@ -890,6 +969,7 @@ internal static class Program
             Status = CaptureStatus.Selected,
             Text = Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
             FocusMovedWithinWindow = true,
+            FocusedElementClass = "NetUIHWND",
         });
         while (Console.ReadLine() is not null)
         {

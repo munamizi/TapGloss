@@ -267,7 +267,8 @@ public static partial class ClipboardFallback
     // 松键后恢复并复查编辑焦点，再按需备份剪贴板和发送一次复制。
     internal static async Task<SelectionCapture> _captureAsync(nint sourceWindow, nint clipboardWindow,
         CancellationToken cancellationToken, nint sourceFocus = 0, bool quickProbe = false,
-        Func<CancellationToken, Task<SelectionCapture>>? recheckFocus = null, bool requireFocusRecheck = false)
+        Func<CancellationToken, Task<SelectionCapture>>? recheckFocus = null, bool requireFocusRecheck = false,
+        SelectionCapture? automationCapture = null)
     {
         long startedAt = Stopwatch.GetTimestamp();
         var recovery = new CopyFocusRecovery();
@@ -310,9 +311,14 @@ public static partial class ClipboardFallback
         SelectionCapture _finish(SelectionCapture result, LookupReason reason)
         {
             recorded = true;
-            LookupDiagnostics._record(reason, result.Status, sourceWindow, sourceFocus, startedAt, recovery.DismissCount);
+            LookupDiagnostics._record(reason, result.Status, sourceWindow, sourceFocus, startedAt, recovery.DismissCount,
+                automationCapture);
             return result;
         }
+
+        // 共用复查入口，保留最近一次可用于日志的 UIA 核验结果。
+        async Task<SelectionCapture> _recheckAsync(CancellationToken token) =>
+            automationCapture = await recheckFocus!(token).ConfigureAwait(false);
 
         // 选区复查期间遇到迟到的功能区时重新认领，复查直接取到选区时不打开剪贴板。
         async Task<SelectionCapture?> _prepareFocusAsync(bool requireRecheck)
@@ -322,7 +328,7 @@ public static partial class ClipboardFallback
                     () => _readCopyPreparationState(sourceWindow), _dismissRibbonAsync,
                     () => Stopwatch.GetElapsedTime(startedAt), () => Task.Delay(10, cancellationToken)),
                 () => _readCopyPreparationState(sourceWindow),
-                recheckFocus is null ? null : () => recheckFocus(cancellationToken),
+                recheckFocus is null ? null : () => _recheckAsync(cancellationToken),
                 () => _canProbeNoSelection(sourceWindow)).ConfigureAwait(false);
             if (result is not null)
             {
@@ -348,7 +354,7 @@ public static partial class ClipboardFallback
             deadline.CancelAfter(remaining);
             try
             {
-                SelectionCapture current = await recheckFocus(deadline.Token).ConfigureAwait(false);
+                SelectionCapture current = await _recheckAsync(deadline.Token).ConfigureAwait(false);
                 if (_blockedInput(current) is { } blocked)
                 {
                     return (false, blocked);
