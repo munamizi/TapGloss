@@ -212,7 +212,9 @@ internal sealed class LookupTray : IDisposable
             {
                 _cancelTranslation();
                 _manualCopy = (sourceWindow, sourceFocus, direction, capture.ClipboardSequence, Environment.TickCount64);
-                string instructions = $"在原窗口按 Ctrl+C，再按 {shortcut}。取得文字后直接翻译。";
+                string instructions = capture.IsTerminal
+                    ? $"在终端复制选中文字（如 Ctrl+Insert 或右键复制，勿按 Ctrl+C），再按 {shortcut}。取得文字后直接翻译。"
+                    : $"在原窗口按 Ctrl+C，再按 {shortcut}。取得文字后直接翻译。";
                 if (!string.IsNullOrWhiteSpace(capture.Detail))
                 {
                     instructions = capture.Detail + Environment.NewLine + instructions;

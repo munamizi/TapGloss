@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -32,6 +33,7 @@ internal static class Program
                     string fixture = _copyWorkerFixture(_testBundle(directory));
                     _testWordNormalization();
                     _testSelectionRules();
+                    _testTerminalClipboardRules();
                     await _testCopyFocusRecoveryAsync();
                     await _testClipboardFocusAndReplacementAsync();
                     _testNativeWindows();
@@ -107,10 +109,28 @@ internal static class Program
             (node, _) => node == "edit" ? new(CaptureStatus.Selected, "sample") : null, _ => true);
         _check(terminal is { Status: CaptureStatus.Selected, IsTerminal: true },
             "成功获取文本后仍要检查终端祖先。");
-        SelectionCapture empty = SelectionReader._scanFocusChain("edit", _ => "xterm",
-            (node, _) => node == "xterm", (_, _) => new(CaptureStatus.NoSelection), _ => true);
-        _check(empty is { Status: CaptureStatus.Unavailable, FallbackMode: ClipboardFallbackMode.None },
-            "终端空选区不得转到自动剪贴板。");
+        SelectionCapture empty = SelectionReader._scanFocusChain("edit", node => node == "edit" ? "xterm" : null,
+            (node, _) => node == "xterm", (node, _) => node == "edit" ? new(CaptureStatus.NoSelection) : null, _ => true);
+        SelectionCapture noTextPattern = SelectionReader._scanFocusChain("xterm", _ => null,
+            (node, _) => node == "xterm", (_, _) => null, _ => true);
+        _check(empty is { Status: CaptureStatus.Unavailable, FallbackMode: ClipboardFallbackMode.Automatic,
+                IsTerminal: true, AutomationFocusChecked: true } && noTextPattern == empty,
+            "终端隐藏输入框未读到文本时，已核验的焦点应允许安全复制。");
+        SelectionCapture canvasSelection = SelectionReader._scanFocusChain("edit", node => node == "edit" ? "xterm" : null,
+            (node, _) => node == "xterm",
+            (node, readText) => node == "edit" ? new(CaptureStatus.NoSelection)
+                : readText ? new(CaptureStatus.Selected, "canvas") : null, _ => true);
+        _check(canvasSelection is { Status: CaptureStatus.Selected, IsTerminal: true, Text: "canvas" },
+            "隐藏输入框返回空选区后仍应读取终端画布的 UIA 选区。");
+        SelectionCapture terminalMoved = SelectionReader._scanFocusChain("xterm", _ => null,
+            (node, _) => node == "xterm", (_, _) => null, _ => false);
+        _check(terminalMoved is { Status: CaptureStatus.Unavailable, FallbackMode: ClipboardFallbackMode.None,
+                IsTerminal: true, AutomationFocusChecked: false },
+            "终端焦点发生变化时应保留终端标记并拦截自动复制。");
+        SelectionCapture terminalReadFailed = SelectionReader._scanFocusChain("xterm", _ => null,
+            (node, _) => node == "xterm", (_, _) => throw new COMException(), _ => true);
+        _check(terminalReadFailed is { FallbackMode: ClipboardFallbackMode.Automatic, IsTerminal: true },
+            "读取已识别的终端控件失败时应保留终端标记。");
         SelectionCapture password = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
             (_, _) => new(CaptureStatus.Protected), _ => true);
         _check(password is { Status: CaptureStatus.Protected, FallbackMode: ClipboardFallbackMode.None },
@@ -197,13 +217,70 @@ internal static class Program
             && !SelectionReader._canPasteAfterAutomationCheck(sameWindow, 0, 41),
             "焦点发生变化时必须重新核验，核验中再次变化不能粘贴。");
         _check(!SelectionReader._canPasteAfterAutomationCheck(password, 0, 0)
-            && !SelectionReader._canPasteAfterAutomationCheck(terminal, 0, 0),
+            && !SelectionReader._canPasteAfterAutomationCheck(terminal, 0, 0)
+            && !SelectionReader._canPasteAfterAutomationCheck(empty, 0, 0),
             "没有子句柄时仍禁止向 UIA 已识别的密码框或终端粘贴。");
 
         SelectionCapture tooLong = SelectionReader._scanFocusChain("edit", _ => null, (_, _) => false,
             (_, _) => new(CaptureStatus.TooLong), _ => true);
         _check(tooLong is { Status: CaptureStatus.TooLong, FallbackMode: ClipboardFallbackMode.None },
             "超出长度限制后不能转到自动剪贴板。");
+    }
+
+    // 验证原生终端识别、Insert 注入以及内嵌终端选区的读回规则。
+    private static void _testTerminalClipboardRules()
+    {
+        string[] terminals = ["Xshell", "XshellCore", "mObAxTeRm_Personal_24.2", "putty-0.81", "WindTerm", "mintty",
+            "SecureCRT9", "kitty-portable", "WindowsTerminal", "conhost", "FinalShell", "electerm", "Termius",
+            "warp", "rio", "ghostty", "Wave"];
+        _check(terminals.All(ClipboardFallback._isTerminalProcess)
+            && terminals.All(name => !ClipboardFallback._canProbeNoSelection(name))
+            && !ClipboardFallback._isTerminalProcess("notepad"),
+            "已知终端及其便携版进程不得探测 UIA 已确认的空选区。");
+        _check(new[] { "Xshell8::MainFrame_0", "PuTTY", "mintty", "VirtualConsoleClass",
+                "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS" }.All(ClipboardFallback._isTerminalWindowClass)
+            && !ClipboardFallback._isTerminalWindowClass("Edit"),
+            "终端宿主类名应匹配，普通编辑框不应匹配。");
+        _check(ClipboardFallback._isTriggerKeyPressed(key => key == 0x2D),
+            "Insert 未松开时不得发送复制组合键。");
+
+        var keyMethod = typeof(ClipboardFallback).GetMethod("_key", BindingFlags.Static | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("找不到键盘输入构造方法。");
+        _check(_inputFlags(0x2D, 0) == 1 && _inputFlags(0x2D, 2) == 3
+            && _inputFlags(0x43, 0) == 0 && _inputFlags(0x43, 2) == 2,
+            "扩展标记应出现在 Insert 的按下与抬起事件中，普通 Ctrl+C 键码不受影响。");
+
+        SelectionCapture terminal = SelectionReader._automationUnavailable(null) with
+        {
+            IsTerminal = true,
+            AutomationFocusChecked = true,
+        };
+        SelectionCapture protectedTerminal = terminal with { Status = CaptureStatus.Protected };
+        SelectionCapture nativeEmpty = new(CaptureStatus.NoSelection) { IsTerminal = true, AutomationFocusChecked = true };
+        _check(ClipboardFallback._afterFocusRecheck(nativeEmpty, () => true, out bool nativeProbe) == nativeEmpty
+            && !nativeProbe, "原生终端 UIA 已确认无选区时不发复制键。");
+        _check(ClipboardFallback._afterFocusRecheck(terminal, () => false, out bool probe) is null && !probe
+            && ClipboardFallback._afterFocusRecheck(protectedTerminal, () => false, out _) == protectedTerminal
+            && ClipboardFallback._afterFocusRecheck(terminal with { FocusMovedWithinWindow = true },
+                () => false, out _) is { Status: CaptureStatus.Unavailable },
+            "终端复查应放行稳定焦点，拦截密码框和明确的焦点变化。");
+
+        const string line = "terminal output\r\n";
+        _check(ClipboardFallback._classifyCopiedText(line, () => ClipboardFallback._isLineCopyEditor(""))
+                is { Status: CaptureStatus.Copied, Text: "terminal output" }
+            && ClipboardFallback._classifyCopiedText(line, () => ClipboardFallback._isLineCopyEditor("Code"))
+                is { Status: CaptureStatus.NeedsManualCopy },
+            "终端复制的单行可带换行符，编辑器仍要识别自动整行复制。");
+
+        // 读取真实 INPUT 结构的标志位，验证扩展键标记进入了待发送的事件。
+        uint _inputFlags(ushort key, uint flags)
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            object input = keyMethod.Invoke(null, [key, flags])!;
+            object data = input.GetType().GetField("Data", fields)!.GetValue(input)!;
+            object keyboard = data.GetType().GetField("Keyboard", fields)!.GetValue(data)!;
+            return (uint)keyboard.GetType().GetField("Flags", fields)!.GetValue(keyboard)!;
+        }
     }
 
     // 用模拟时钟验证迟到功能区、双层 Esc、30 毫秒稳定等待及发键阻断。
@@ -353,6 +430,35 @@ internal static class Program
                 $"稳定画布中的 UIA 节点变化应通过剪贴板复查：[{initialClass}] -> [{currentClass ?? "不可用"}]。");
         }
 
+        var parents = new Dictionary<string, string>
+        {
+            ["outline"] = "page", ["page"] = "canvas", ["item"] = "outline",
+            ["otherOutline"] = "page", ["otherWindow"] = "outline",
+        };
+        // 以实际窗口树的结构验证双向祖先关系、不同分支及独立窗口边界。
+        bool _related(string first, string current) =>
+            SelectionReader._sameDocumentBranch(first, current, "canvas", canvas, n => parents.GetValueOrDefault(n),
+                n => n == "otherWindow" ? 77 : n == "canvas" ? canvas : 0, (a, b) => a == b);
+
+        _check(_related("canvas", "outline") && _related("item", "outline")
+            && !_related("outline", "otherOutline") && !_related("otherWindow", "outline")
+            && !_related("unrelated", "outline"), "必须在同一独立原生控件内逐层确认两个节点的祖先关系。");
+        SelectionCapture verified = SelectionReader._scanFocusChain("canvas", _ => null, (_, _) => false, (_, _) => null,
+            _ => SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                canvasClass, canvasClass, 50033, "OneNote::ContentOutline", document, () => _related("canvas", "outline")));
+        _check(verified.AutomationFocusChecked && !verified.FocusMovedWithinWindow
+            && ClipboardFallback._afterFocusRecheck(verified, () => true, out _, true) is null,
+            "画布进入其实际正文子节点，应保留复查结果并允许安全复制。");
+        _check(!SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                    canvasClass, canvasClass, 50033, "OneNote::ContentOutline", document, () => false)
+            && !SelectionReader._canVerifyStableChildFocus(window, window, window, true, false, false,
+                    canvasClass, canvasClass, 50033, "OneNote::ContentOutline", document, () => true)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas + 1, true, false, false,
+                    canvasClass, canvasClass, 50033, "OneNote::ContentOutline", document, () => true)
+            && !SelectionReader._canVerifyStableChildFocus(window, canvas, canvas, true, false, false,
+                    canvasClass, canvasClass, 50033, "OtherEdit", edit, () => true),
+            "未证明归属、顶层共享句柄、原生焦点改变或独立编辑框均不能靠文档关系放行。");
+
         const string chromeClass = "Chrome_WidgetWin_1";
         _check(!SelectionReader._canVerifyStableChildFocus(window, window, window, true, false, false,
                    chromeClass, chromeClass, document, chromeClass, document)
@@ -394,12 +500,14 @@ internal static class Program
             File.WriteAllText(path + ".old", "old-generation");
             LookupDiagnostics._write(root, LookupReason.UiaSelectedRibbonRetained, CaptureStatus.Selected,
                 "OneNote", "OneNote::DocumentCanvas", "NetUIToolWindow", false, 2, 181,
-                "NetUIHWND", uiaChecked: true, uiaMoved: false);
+                "NetUIHWND", uiaChecked: true, uiaMoved: false,
+                comparison: new(50033, "OneNote::ContentOutline", 50030, true, true));
 
             const string privateText = "private-selection translation-secret";
             LookupDiagnostics._write(root, LookupReason.AfterRecheckUnverified, CaptureStatus.Unavailable,
                 privateText, "forged-field=value", "window-title\r\nclipboard-secret", true, 0, 42,
-                "NetUIHWND\r\nuiaForged=clipboard-secret", uiaMoved: true);
+                "NetUIHWND\r\nuiaForged=clipboard-secret", uiaMoved: true,
+                comparison: new(50033, "forged=value\nsecret", 50004, true, false));
             LookupDiagnostics._write(root, LookupReason.EntryUnverified, CaptureStatus.Unavailable,
                 "", "", "", false, 0, 1);
             string[] lines = File.ReadAllLines(path);
@@ -409,10 +517,11 @@ internal static class Program
             _check(lines[0].Contains("reason=uia-selected-ribbon-retained", StringComparison.Ordinal)
                 && lines[0].Contains("sourceClass=OneNote initialFocusClass=OneNote::DocumentCanvas finalFocusClass=NetUIToolWindow",
                     StringComparison.Ordinal)
-                && lines[0].EndsWith("dismissCount=2 elapsedMs=181 uiaClass=NetUIHWND uiaChecked=True uiaMoved=False",
+                && lines[0].Contains("dismissCount=2 elapsedMs=181 uiaClass=NetUIHWND uiaChecked=True uiaMoved=False",
                     StringComparison.Ordinal)
                 && lines[1].Contains("sourceClass=- initialFocusClass=- finalFocusClass=-", StringComparison.Ordinal)
-                && lines[1].EndsWith("uiaClass=- uiaChecked=False uiaMoved=True", StringComparison.Ordinal)
+                && lines[0].EndsWith("initialControlType=50033 currentClass=OneNote::ContentOutline currentControlType=50030 sameFocusHandle=True sameDocumentBranch=True", StringComparison.Ordinal)
+                && lines[1].Contains("uiaClass=- uiaChecked=False uiaMoved=True initialControlType=50033 currentClass=-", StringComparison.Ordinal)
                 && !lines[1].Contains("secret", StringComparison.OrdinalIgnoreCase)
                 && !lines[1].Contains("forged", StringComparison.OrdinalIgnoreCase)
                 && lines[2].EndsWith("uiaClass=- uiaChecked=False uiaMoved=False", StringComparison.Ordinal),
@@ -946,7 +1055,8 @@ internal static class Program
         using var reader = new SelectionAutomationWorker(executable, TimeSpan.FromMilliseconds(750));
         SelectionCapture first = await reader._readAsync(0, CancellationToken.None);
         _check(int.TryParse(first.Text, out int firstPid), "选区进程应返回测试进程号。");
-        _check(first.FocusMovedWithinWindow && first.FocusedElementClass == "NetUIHWND",
+        _check(first.FocusMovedWithinWindow && first.FocusedElementClass == "NetUIHWND"
+            && first.Comparison is { CurrentClass: "OneNote::ContentOutline", SameNativeFocus: true },
             "选区进程应向主进程传回焦点变化标记和诊断类名。");
         using var process = Process.GetProcessById(firstPid);
         SelectionCapture second = await reader._readAsync(0, CancellationToken.None);
@@ -970,6 +1080,7 @@ internal static class Program
             Text = Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
             FocusMovedWithinWindow = true,
             FocusedElementClass = "NetUIHWND",
+            Comparison = new FocusComparison(50033, "OneNote::ContentOutline", 50030, true, true),
         });
         while (Console.ReadLine() is not null)
         {

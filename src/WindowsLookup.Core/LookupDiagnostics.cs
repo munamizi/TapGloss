@@ -22,6 +22,8 @@ internal enum LookupReason
     ClipboardWindowMissing,
     TriggerKeysHeld,
     TerminalBlocked,
+    TerminalCopyOk,
+    TerminalNeedsManualCopy,
     StabilizeTimeout,
     StabilizeBlocked,
     RecheckMismatch,
@@ -53,17 +55,20 @@ internal static class LookupDiagnostics
         _write(LogDirectory, reason, status, SelectionReader._getWindowClass(source), SelectionReader._getWindowClass(initialFocus),
             hasFocus ? SelectionReader._getWindowClass(finalFocus) : "", hasFocus && inMenu, dismissCount,
             (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, automationCapture?.FocusedElementClass,
-            automationCapture?.AutomationFocusChecked ?? false, automationCapture?.FocusMovedWithinWindow ?? false);
+            automationCapture?.AutomationFocusChecked ?? false, automationCapture?.FocusMovedWithinWindow ?? false,
+            automationCapture?.Comparison);
     }
 
     // 串行写入一条限定字段的记录，超过 256 KiB 前轮转并保留一份旧文件。
     internal static void _write(string directory, LookupReason reason, CaptureStatus status, string sourceClass,
         string initialFocusClass, string finalFocusClass, bool inMenu, int dismissCount, long elapsedMs,
-        string? uiaClass = null, bool uiaChecked = false, bool uiaMoved = false)
+        string? uiaClass = null, bool uiaChecked = false, bool uiaMoved = false, FocusComparison? comparison = null)
     {
         string reasonCode = JsonNamingPolicy.KebabCaseLower.ConvertName(reason.ToString());
+        string focusFields = comparison is null ? "" : FormattableString.Invariant(
+            $" initialControlType={comparison.InitialType} currentClass={_classToken(comparison.CurrentClass)} currentControlType={comparison.CurrentType?.ToString() ?? "-"} sameFocusHandle={comparison.SameNativeFocus?.ToString() ?? "-"} sameDocumentBranch={comparison.SameDocumentBranch?.ToString() ?? "-"}");
         string line = FormattableString.Invariant(
-            $"{DateTimeOffset.UtcNow:O} status={status} reason={reasonCode} sourceClass={_classToken(sourceClass)} initialFocusClass={_classToken(initialFocusClass)} finalFocusClass={_classToken(finalFocusClass)} inMenu={inMenu} dismissCount={dismissCount} elapsedMs={elapsedMs} uiaClass={_classToken(uiaClass)} uiaChecked={uiaChecked} uiaMoved={uiaMoved}\r\n");
+            $"{DateTimeOffset.UtcNow:O} status={status} reason={reasonCode} sourceClass={_classToken(sourceClass)} initialFocusClass={_classToken(initialFocusClass)} finalFocusClass={_classToken(finalFocusClass)} inMenu={inMenu} dismissCount={dismissCount} elapsedMs={elapsedMs} uiaClass={_classToken(uiaClass)} uiaChecked={uiaChecked} uiaMoved={uiaMoved}{focusFields}\r\n");
         try
         {
             lock (LogLock)

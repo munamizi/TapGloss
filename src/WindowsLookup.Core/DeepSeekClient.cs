@@ -238,7 +238,7 @@ public sealed partial class DeepSeekClient
               只输出 JSON，例如 {"english":"clear cache"}。
               """
             : isWord ? """
-              查一个英文词。分别检查计算机常用义和日常交流高频义，留意动词、名词、形容词等不同词性。
+              查一个英文词。分别检查计算机与 Linux/网络常用义（含命令、协议与系统缩写）和日常交流高频义，留意动词、名词、形容词等不同词性。
               用简体中文各填一个代表义：technical 填计算机义，everyday 填日常义。某类没有常用义就填 null。
               两类都没有时将最常见的义项填入 fallback，其余情况 fallback 为 null。
               ipa 填首义的美式音标（计算机义优先，用 / / 包围），不确定时填 null。
@@ -246,8 +246,9 @@ public sealed partial class DeepSeekClient
               cache → {"technical":"缓存","everyday":null,"fallback":null,"ipa":"/kæʃ/"}。
               """
             : """
-              将短语或句子译为自然的简体中文，保留原有分段和需要保留的代码标识。
-              输出 JSON 格式，例如 {"chinese":"清除缓存","ipa":null}。
+              将英文短语、句子、报错日志或终端命令输出译为清晰自然的简体中文，保留原有分段与换行。
+              普通句子自然直译，仅保留必要的变量名、路径或专有标识；若是终端命令、CLI 状态输出、参数标志或下划线字段（如 ip、docker、systemctl、netstat 输出），必须将其中的缩写、标志位和状态字段译为准确的中文含义（关键原名或数值可紧跟保留），禁止把英文原样照抄返回。
+              只输出 JSON，例如 {"chinese":"清除缓存","ipa":null}；又如 "mtu 1500 qdisc noqueue state UP" → {"chinese":"最大传输单元(mtu) 1500，排队规则(qdisc) 无队列，状态 已启用(UP)","ipa":null}。
               """;
         var body = new
         {

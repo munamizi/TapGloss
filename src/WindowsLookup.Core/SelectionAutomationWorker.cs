@@ -84,6 +84,7 @@ internal sealed class SelectionAutomationWorker : IDisposable
                 FocusMovedWithinWindow = reply.FocusMovedWithinWindow,
                 IsTerminal = reply.IsTerminal,
                 FocusedElementClass = reply.FocusedElementClass,
+                Comparison = reply.Comparison,
             };
         }
         catch (OperationCanceledException)
@@ -200,7 +201,7 @@ internal sealed class SelectionAutomationWorker : IDisposable
             Console.WriteLine(JsonSerializer.Serialize(
                 new SelectionReply(capture.Status, capture.Text, capture.Detail, capture.SelectionBounds,
                     capture.FallbackMode, capture.AutomationFocusChecked, capture.FocusMovedWithinWindow, capture.IsTerminal,
-                    capture.FocusedElementClass)));
+                    capture.FocusedElementClass, capture.Comparison)));
         }
     }
 
@@ -224,5 +225,5 @@ internal sealed class SelectionAutomationWorker : IDisposable
 
     private sealed record SelectionReply(CaptureStatus Status, string? Text, string? Detail, Rectangle? Bounds,
         ClipboardFallbackMode FallbackMode, bool AutomationFocusChecked, bool FocusMovedWithinWindow, bool IsTerminal,
-        string? FocusedElementClass);
+        string? FocusedElementClass, FocusComparison? Comparison);
 }
